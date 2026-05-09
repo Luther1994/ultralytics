@@ -1,0 +1,44 @@
+# Ultralytics YOLO 🚀, AGPL-3.0 license
+# ImageNet-1k dataset https://www.image-net.org/index.php by Stanford University
+# Simplified class names from https://github.com/anishathalye/imagenet-simple-labels
+# Documentation: https://docs.ultralytics.com/datasets/classify/imagenet/
+# Example usage: yolo train task=classify data=imagenet
+# parent
+# ├── ultralytics
+# └── datasets
+#     └── imagenet  ← downloads here (144 GB)
+
+# Train/val/test sets as 1) dir: path/to/imgs, 2) file: path/to/imgs.txt, or 3) list: [path/to/imgs1, path/to/imgs2, ..]
+path: /home/hkgc/workspace/Dataset/iXview # dataset root dir
+train: train # train images (relative to 'path') 1281167 images
+val: val # val images (relative to 'path') 50000 images
+test: test #test images (optional)
+
+#classes
+names:
+  0: CivilianAircraft # 飞机
+  1: CivilianShip # 船只
+  2: Harbor # 港口
+  3: Bridge # 桥梁
+  4: CivilianVehicle # 车辆
+  5: LargeVehicle # 大型车辆
+  6: Airport # 机场
+  7: ArmoredVehicle # 装甲车辆
+  8: Tank # 坦克
+  9:  LightMilitaryVehicle  # 特殊军事车辆
+  10: MilitaryCargoVehicle # 轻型军事车辆
+  11: Fighter # 战斗机
+  12: Transport # 运输机
+  13: AWACS # 预警机
+  14: MobileRadarVehicle # 移动式雷达
+  15: Launcher # 发射器
+  16: AircraftCarrier # 航母
+  17: MerchantShip # 货船
+  18: Submarine # 潜水艇
+  19: Warcraft # 战争机器
+  20: Building # 建筑物
+  21: DamagedBuilding # 受损建筑
+  22: CommandPost # 指挥所
+  23: MilitaryBase # 军事基地
+  24: Barracks # 军营/哨所
+  25: RadarStation # 雷达站

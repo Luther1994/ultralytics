@@ -1,0 +1,12 @@
+# Train/val/test sets as 1) dir: path/to/imgs, 2) file: path/to/imgs.txt, or 3) list: [path/to/imgs1, path/to/imgs2, ..]
+path: /home/hkgc/workspace/Dataset/132_simulations/simV3 # dataset root dir
+train: train # train images (relative to 'path') 1281167 images
+val: val # val images (relative to 'path') 50000 images
+test: test #test images (optional)
+#classes
+names:
+  0: Launcher # 发射器
+  1: MilitaryVehicle # 军车
+  2: MissleLauncher # 火箭发射器
+  3: RadarVehicle #雷达车
+  4: Tank # 坦克

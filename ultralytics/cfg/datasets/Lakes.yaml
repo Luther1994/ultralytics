@@ -1,0 +1,7 @@
+path: /home/hkgc/workspace/Dataset/Lakes/images # dataset root dir
+train: train # train images (relative to 'path') 1281167 images
+val: val # val images (relative to 'path') 50000 images
+test: test #test images (optional)
+#classes
+names:
+  0: Lake

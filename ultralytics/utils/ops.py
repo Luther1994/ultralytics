@@ -216,7 +216,12 @@ def non_max_suppression(
         prediction = prediction[0]  # select only inference output
     if classes is not None:
         classes = torch.tensor(classes, device=prediction.device)
-
+    # with open('result.csv', 'w') as f:
+    #     for i in range(prediction.shape[1]):
+    #         for j in range(prediction.shape[2]):
+    #             f.write(str(prediction[0][i][j]) + ',')
+    #         f.write('\n')
+    
     if prediction.shape[-1] == 6:  # end-to-end model (BNC, i.e. 1,300,6)
         output = [pred[pred[:, 4] > conf_thres][:max_det] for pred in prediction]
         if classes is not None:
