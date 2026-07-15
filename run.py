@@ -72,12 +72,17 @@ class YoloDetector:
 
     def track(self, source, tracker="bytetrack.yaml"):
         results = self.model.track(
-            source, show=False, tracker=tracker, conf=0.45, device=self.device, save=True
+            source,
+            show=False,
+            tracker=tracker,
+            conf=0.45,
+            device=self.device,
+            save=True,
         )
         for i, r in enumerate(results):
             r.save(filename=f"track_result_{i}.jpg")
 
-    def val(self, imgsz=640, data_path=None, batch=8, task=None,plots = None):
+    def val(self, imgsz=640, data_path=None, batch=8, task=None, plots=None):
         """
         val model,if data_path is not None,val model with data_path else val model after training on val set in XXX.yaml cfg file
         """
@@ -85,14 +90,27 @@ class YoloDetector:
         if task:
             val_kwargs["task"] = task
         self.model.val(
-            save_json=True, data=data_path, imgsz=imgsz, batch=batch,plots=plots, **val_kwargs
+            save_json=True,
+            data=data_path,
+            imgsz=imgsz,
+            batch=batch,
+            plots=plots,
+            **val_kwargs,
         )
 
     def export(self, f="onnx", batch=1, dynamic=False, imgsz=(1920, 1080)):
-        if f == 'rknn':
-            self.model.export(format=f, dynamic=dynamic,
-                              batch=batch, imgsz=imgsz, device=self.device, name='rk3588')
-        self.model.export(format=f, dynamic=dynamic, batch=batch, imgsz=imgsz,device=self.device)
+        if f == "rknn":
+            self.model.export(
+                format=f,
+                dynamic=dynamic,
+                batch=batch,
+                imgsz=imgsz,
+                device=self.device,
+                name="rk3588",
+            )
+        self.model.export(
+            format=f, dynamic=dynamic, batch=batch, imgsz=imgsz, device=self.device
+        )
         # if format == "onnx":
         #     model = onnx.load(path)
         #     meta = model.metadata_props.add()
@@ -113,8 +131,7 @@ def add_task_argument(parser):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(
-        description="Train or Detect using YOLO model")
+    parser = argparse.ArgumentParser(description="Train or Detect using YOLO model")
     subparsers = parser.add_subparsers(dest="command")
 
     parser.add_argument(
@@ -124,8 +141,7 @@ def parse_args():
         default="weights/yolo11x.pt",
         help="Path to the pretrained weights",
     )
-    parser.add_argument("--device", type=str,
-                        default="cuda:0", help="Device to run on")
+    parser.add_argument("--device", type=str, default="cuda:0", help="Device to run on")
 
     # Train command
     train_parser = subparsers.add_parser("train", help="Train the model")
@@ -143,16 +159,16 @@ def parse_args():
     train_parser.add_argument(
         "--imgsz", "-S", type=int, default=1920, help="Training image size"
     )
-    train_parser.add_argument(
-        "--batch", type=int, default=4, help="Batch size")
+    train_parser.add_argument("--batch", type=int, default=4, help="Batch size")
     train_parser.add_argument(
         "--resume", "-R", action="store_true", default=False, help="continue training"
     )
     train_parser.add_argument(
         "--val", action="store_true", help="validate during training"
     )
-    train_parser.add_argument("--workers", type=int,
-                              default=8, help="number of workers")
+    train_parser.add_argument(
+        "--workers", type=int, default=8, help="number of workers"
+    )
     train_parser.add_argument(
         "--plots", action="store_true", help="save plots during training"
     )
@@ -165,8 +181,7 @@ def parse_args():
         help="use overlap mask during training",
     )
     # Predict command
-    predict_parser = subparsers.add_parser(
-        "predict", help="Perform prediction")
+    predict_parser = subparsers.add_parser("predict", help="Perform prediction")
     add_task_argument(predict_parser)
     predict_parser.add_argument(
         "--source", type=str, required=True, help="Path to the image for prediction"
@@ -178,13 +193,11 @@ def parse_args():
         default=(1088, 640),
         help="Image size for prediction",
     )
-    predict_parser.add_argument(
-        "--save", action="store_true", help="save result")
+    predict_parser.add_argument("--save", action="store_true", help="save result")
     predict_parser.add_argument(
         "--save_txt", action="store_true", help="save result to txt"
     )
-    predict_parser.add_argument(
-        "--batch", type=int, default=4, help="batch size")
+    predict_parser.add_argument("--batch", type=int, default=4, help="batch size")
     predict_parser.add_argument(
         "--device", type=str, default="cuda:0", help="Device to run on"
     )
@@ -192,8 +205,7 @@ def parse_args():
         "--conf", type=float, default=0.25, help="Confidence threshold"
     )
 
-    track_parser = subparsers.add_parser(
-        "track", help="Track objects in a video")
+    track_parser = subparsers.add_parser("track", help="Track objects in a video")
     track_parser.add_argument(
         "--source", type=str, required=True, help="Path to the video for tracking"
     )
@@ -203,11 +215,14 @@ def parse_args():
     val_parser.add_argument(
         "--data", type=str, default="coco8.yaml", help="Path to dataset YAML"
     )
-    val_parser.add_argument("--imgsz", type=int,
-                            default=640, help="image size for val")
-    val_parser.add_argument("--batch", type=int,
-                            default=8, help="Batch size for val")
-    val_parser.add_argument("--plots",type=bool,default=True,help="Plotting result PR curve and statistic table")
+    val_parser.add_argument("--imgsz", type=int, default=640, help="image size for val")
+    val_parser.add_argument("--batch", type=int, default=8, help="Batch size for val")
+    val_parser.add_argument(
+        "--plots",
+        type=bool,
+        default=True,
+        help="Plotting result PR curve and statistic table",
+    )
     # Export command
     export_parser = subparsers.add_parser(
         "export", help="Export the model to ONNX format"
@@ -227,13 +242,30 @@ def parse_args():
     export_parser.add_argument(
         "--imgsz", type=parse_imgsz, default=(1088, 640), help="input image shape."
     )
+    export_parser.add_argument(
+        "--separate_outputs",
+        type=bool,
+        action="store_false",
+        help="Separate detect output into 6 origin outputs.",
+    )
+    export_parser.add_argument(
+        "--export_hw_optimized",
+        type=bool,
+        action="store_false",
+        help="Modify CF2,delete chunk/split",
+    )
+    export_parser.add_argument(
+        "--uint8_io_dtype",
+        type=bool,
+        action="store_false",
+        help="Set input/output date type to be uint8 while quantize",
+    )
     args = parser.parse_args()
     return args
 
 
 def run(args):
-    model = YoloDetector(args.weights, args.device,
-                         task=getattr(args, "task", None))
+    model = YoloDetector(args.weights, args.device, task=getattr(args, "task", None))
 
     if args.command == "train":
         print(args.val, args.plots, args.iou)
@@ -250,8 +282,13 @@ def run(args):
             task=args.task,
         )
     elif args.command == "val":
-        model.val(data_path=args.data, imgsz=args.imgsz,
-                  batch=args.batch, task=args.task,plots=args.plots)
+        model.val(
+            data_path=args.data,
+            imgsz=args.imgsz,
+            batch=args.batch,
+            task=args.task,
+            plots=args.plots,
+        )
 
     elif args.command == "export":
         model.export(
