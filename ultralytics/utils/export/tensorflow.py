@@ -70,6 +70,8 @@ def onnx2saved_model(
     quantize: int | str | None = None,
     images: np.ndarray | None = None,
     uint8_io_dtype: bool = False,
+    preserve_io_names: bool = False,
+    per_tensor_quantization: bool = False,
     disable_group_convolution: bool = False,
     cuda: bool = False,
     prefix: str = "",
@@ -82,6 +84,8 @@ def onnx2saved_model(
         quantize (int | str | None): Precision scheme, 8 for INT8.
         images (np.ndarray | None, optional): Calibration images for INT8 quantization in BHWC format.
         uint8_io_dtype (bool, optional): Use UINT8 instead of INT8 input/output tensors for static PTQ.
+        preserve_io_names (bool, optional): Copy ONNX input/output names to the generated LiteRT model.
+        per_tensor_quantization (bool, optional): Use per-tensor instead of per-channel static quantization.
         disable_group_convolution (bool, optional): Disable group convolution optimization. Defaults to False.
         cuda (bool, optional): True if exporting on a CUDA device; selects GPU onnxruntime and keeps GPUs visible to
             TensorFlow, which are otherwise hidden so CPU exports never touch GPU memory. Defaults to False.
@@ -195,8 +199,8 @@ def onnx2saved_model(
         not_use_onnxsim=True,
         verbosity="error",  # note INT8-FP16 activation bug https://github.com/ultralytics/ultralytics/issues/15873
         output_integer_quantized_tflite=use_int8,
-        quant_type="per-tensor" if uint8_io_dtype else "per-channel",
-        copy_onnx_input_output_names_to_tflite=uint8_io_dtype,
+        quant_type="per-tensor" if uint8_io_dtype or per_tensor_quantization else "per-channel",
+        copy_onnx_input_output_names_to_tflite=uint8_io_dtype or preserve_io_names,
         custom_input_op_name_np_data_path=np_data,
         enable_batchmatmul_unfold=not use_int8,  # fix lower no. of detected objects on GPU delegate
         output_signaturedefs=True,  # fix error with Attention block group convolution

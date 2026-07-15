@@ -1128,16 +1128,17 @@ class Exporter:
         ``quantize='w8a32'`` (dynamic/weight-only INT8, int8 weights + FP32 activations, no calibration needed).
         """
         assert MACOS or (LINUX and not ARM64), "LiteRT export only supported on Linux x86 and macOS"
-        from ultralytics.utils.export.litert import onnx2litert_uint8, torch2litert
+        from ultralytics.utils.export.litert import onnx2litert_quantized, torch2litert
 
-        if self.args.uint8_io_dtype:
+        if self.args.uint8_io_dtype or (self.args.separate_outputs and self.args.quantize == 8):
             self.args.simplify = True
-            return onnx2litert_uint8(
+            return onnx2litert_quantized(
                 self.export_onnx(),
                 self.file,
                 images=self.get_int8_calibration_images(prefix),
                 metadata=self.metadata,
                 prefix=prefix,
+                uint8_io_dtype=self.args.uint8_io_dtype,
             )
 
         return torch2litert(

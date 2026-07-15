@@ -154,8 +154,9 @@ def test_litert_mcu_export_arguments():
             get_cfg(overrides={arg: "true"})
 
 
-def test_litert_uint8_wrapper(tmp_path, monkeypatch):
-    """Check the onnx2tf compatibility path selects UINT8 I/O and emits one metadata-bearing LiteRT file."""
+@pytest.mark.parametrize(("uint8_io_dtype", "io_dtype"), [(False, "int8"), (True, "uint8")])
+def test_litert_quantized_wrapper(tmp_path, monkeypatch, uint8_io_dtype, io_dtype):
+    """Check the onnx2tf M55M1 path selects INT8/UINT8 I/O and emits one metadata-bearing LiteRT file."""
     import json
     import zipfile
 
@@ -166,7 +167,8 @@ def test_litert_uint8_wrapper(tmp_path, monkeypatch):
 
     def fake_onnx2saved_model(onnx_file, output_dir, **kwargs):
         assert onnx_file.endswith("model.onnx")
-        assert kwargs["quantize"] == 8 and kwargs["uint8_io_dtype"]
+        assert kwargs["quantize"] == 8 and kwargs["uint8_io_dtype"] is uint8_io_dtype
+        assert kwargs["preserve_io_names"] and kwargs["per_tensor_quantization"]
         output_dir.mkdir(parents=True)
         (output_dir / "model_full_integer_quant.tflite").write_bytes(b"tflite")
 
@@ -178,19 +180,30 @@ def test_litert_uint8_wrapper(tmp_path, monkeypatch):
             pass
 
         def get_input_details(self):
-            return [{"dtype": np.uint8}]
+            return [{"dtype": getattr(np, io_dtype)}]
 
         def get_output_details(self):
-            return [{"dtype": np.uint8}] * 6
+            return [{"dtype": getattr(np, io_dtype)}] * 6
 
     monkeypatch.setattr(tensorflow_export, "onnx2saved_model", fake_onnx2saved_model)
     monkeypatch.setattr("ai_edge_litert.interpreter.Interpreter", FakeInterpreter)
-    reordered = []
-    monkeypatch.setattr(litert_export, "_reorder_separated_outputs", lambda file: reordered.append(file))
+    finalized = []
+    monkeypatch.setattr(
+        litert_export,
+        "_finalize_mcu_model",
+        lambda file, metadata, dtype: finalized.append((file, metadata, dtype)),
+    )
     metadata = {"task": "detect", "args": {"separate_outputs": True}}
-    file = litert_export.onnx2litert_uint8(tmp_path / "model.onnx", tmp_path / "model.pt", [], metadata, "")
-    assert file.name == "model_uint8.tflite"
-    assert reordered == [file]
+    file = litert_export.onnx2litert_quantized(
+        tmp_path / "model.onnx",
+        tmp_path / "model.pt",
+        [],
+        metadata,
+        "",
+        uint8_io_dtype=uint8_io_dtype,
+    )
+    assert file.name == f"model_{io_dtype}.tflite"
+    assert finalized == [(file, metadata, getattr(np, io_dtype))]
     with zipfile.ZipFile(file) as archive:
         assert json.loads(archive.read("metadata.json"))["task"] == "detect"
 
@@ -642,7 +655,7 @@ def test_export_litert_matrix(task, quantize):
 @pytest.mark.skipif(not LINUX or ARM64, reason="M55M1 LiteRT export is supported on Linux x86")
 @pytest.mark.skipif(not checks.IS_PYTHON_MINIMUM_3_10, reason="litert-torch requires Python>=3.10")
 def test_export_litert_m55m1(isolated_model):
-    """Test M55M1 export uses six INT8 outputs and removes C2f split operators."""
+    """Test M55M1 export uses a named native-NHWC input, six INT8 outputs, and no input transpose or C2f split."""
     import numpy as np
     from ai_edge_litert.interpreter import Interpreter
 
@@ -653,11 +666,16 @@ def test_export_litert_m55m1(isolated_model):
     )
     interpreter = Interpreter(model_path=str(file))
     interpreter.allocate_tensors()
+    input_details = interpreter.get_input_details()[0]
     outputs = interpreter.get_output_details()
-    assert interpreter.get_input_details()[0]["dtype"] == np.int8
+    ops = interpreter._get_ops_details()
+    assert input_details["name"] == "images"
+    assert input_details["shape"].tolist() == [1, 32, 32, 3]
+    assert input_details["dtype"] == np.int8
     assert len(outputs) == 6
     assert all(output["dtype"] == np.int8 for output in outputs)
-    assert not any("SPLIT" in op["op_name"] for op in interpreter._get_ops_details())
+    assert ops[0]["op_name"] != "TRANSPOSE"
+    assert not any("SPLIT" in op["op_name"] for op in ops)
     file.unlink()
 
 

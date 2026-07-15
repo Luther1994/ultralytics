@@ -20,13 +20,31 @@ def _embed_metadata(file: Path, metadata: dict | None) -> None:
         zf.writestr("metadata.json", json.dumps(metadata or {}))
 
 
-def _reorder_separated_outputs(file: Path) -> None:
-    """Restore onnx2tf outputs to three box tensors followed by three class tensors."""
+def _finalize_mcu_model(file: Path, metadata: dict | None, io_dtype) -> None:
+    """Set the M55M1 NHWC input ABI and restore separated-output order in an onnx2tf LiteRT model."""
+    import numpy as np
     import flatbuffers
     from tensorflow.lite.python import schema_py_generated as schema
 
     model = schema.ModelT.InitFromObj(schema.Model.GetRootAsModel(file.read_bytes(), 0))
     subgraph = model.subgraphs[0]
+    if len(subgraph.inputs) != 1:
+        raise RuntimeError(f"Expected one LiteRT model input, but found {len(subgraph.inputs)}.")
+    input_index = subgraph.inputs[0]
+    subgraph.tensors[input_index].name = b"images"
+    for signature in model.signatureDefs or []:
+        for signature_input in signature.inputs or []:
+            if signature_input.tensorIndex == input_index:
+                signature_input.name = b"images"
+    boundary_tensors = {input_index}
+    boundary_ops = {schema.BuiltinOperator.QUANTIZE, schema.BuiltinOperator.DEQUANTIZE, schema.BuiltinOperator.CAST}
+    for op in subgraph.operators:
+        if any(tensor_index in boundary_tensors for tensor_index in op.inputs):
+            op_code = model.operatorCodes[op.opcodeIndex].builtinCode
+            if op_code == schema.BuiltinOperator.TRANSPOSE:
+                raise RuntimeError("M55M1 LiteRT input must be native NHWC, but its input path contains TRANSPOSE.")
+            if op_code in boundary_ops:
+                boundary_tensors.update(op.outputs)
 
     def output_index(tensor_index: int) -> int:
         name = subgraph.tensors[tensor_index].name
@@ -34,54 +52,75 @@ def _reorder_separated_outputs(file: Path) -> None:
         match = re.search(r":(\d+)$", name)
         return int(match.group(1)) if match else -1
 
-    output_indices = [output_index(tensor_index) for tensor_index in subgraph.outputs]
-    if set(output_indices) != set(range(6)):
-        raise RuntimeError(f"Cannot restore separated output order from TFLite tensor names: {output_indices}.")
-    subgraph.outputs = [tensor for _, tensor in sorted(zip(output_indices, subgraph.outputs))]
+    if (metadata or {}).get("args", {}).get("separate_outputs", False):
+        output_indices = [output_index(tensor_index) for tensor_index in subgraph.outputs]
+        if set(output_indices) != set(range(6)):
+            raise RuntimeError(f"Cannot restore separated output order from TFLite tensor names: {output_indices}.")
+        subgraph.outputs = [tensor for _, tensor in sorted(zip(output_indices, subgraph.outputs))]
     builder = flatbuffers.Builder(0)
     packed_model = model.Pack(builder)
     builder.Finish(packed_model, file_identifier=b"TFL3")
     file.write_bytes(builder.Output())
 
+    from ai_edge_litert.interpreter import Interpreter
 
-def onnx2litert_uint8(
+    interpreter = Interpreter(model_path=str(file))
+    interpreter.allocate_tensors()
+    inputs = interpreter.get_input_details()
+    expected_channels = int((metadata or {}).get("channels", 3))
+    if inputs[0]["name"] != "images":
+        raise RuntimeError(f"Expected LiteRT input name 'images', but received '{inputs[0]['name']}'.")
+    if len(inputs[0]["shape"]) != 4 or int(inputs[0]["shape"][-1]) != expected_channels:
+        raise RuntimeError(f"Expected an NHWC LiteRT input with {expected_channels} channels, got {inputs[0]['shape']}.")
+    details = inputs + interpreter.get_output_details()
+    if not all(item["dtype"] == io_dtype for item in details):
+        raise RuntimeError(f"Expected all LiteRT model inputs and outputs to use {np.dtype(io_dtype).name}.")
+
+
+def onnx2litert_quantized(
     onnx_file: str | Path,
     file: str | Path,
     images,
     metadata: dict | None,
     prefix: str,
+    uint8_io_dtype: bool = False,
 ) -> Path:
-    """Export an ONNX model to a static-PTQ LiteRT model with UINT8 boundary tensors using onnx2tf."""
+    """Export ONNX to a native-NHWC static-PTQ LiteRT model with INT8 or UINT8 model I/O using onnx2tf."""
     import numpy as np
 
     from ultralytics.utils.export.tensorflow import onnx2saved_model
 
     file = Path(file)
-    output_file = file.with_name(f"{file.stem}_uint8.tflite")
-    with tempfile.TemporaryDirectory(prefix=f"{file.stem}_uint8_", dir=file.parent) as temp_dir:
+    io_dtype = np.uint8 if uint8_io_dtype else np.int8
+    quant_tag = "uint8" if uint8_io_dtype else "int8"
+    output_file = file.with_name(f"{file.stem}_{quant_tag}.tflite")
+    with tempfile.TemporaryDirectory(prefix=f"{file.stem}_{quant_tag}_", dir=file.parent) as temp_dir:
         output_dir = Path(temp_dir) / "saved_model"
         onnx2saved_model(
             str(onnx_file),
             output_dir,
             quantize=8,
             images=images,
-            uint8_io_dtype=True,
+            uint8_io_dtype=uint8_io_dtype,
+            preserve_io_names=True,
+            per_tensor_quantization=True,
             prefix=prefix,
         )
         from ai_edge_litert.interpreter import Interpreter
 
-        uint8_models = []
+        quantized_models = []
         for candidate in output_dir.rglob("*.tflite"):
             interpreter = Interpreter(model_path=str(candidate))
             interpreter.allocate_tensors()
             details = interpreter.get_input_details() + interpreter.get_output_details()
-            if details and all(item["dtype"] == np.uint8 for item in details):
-                uint8_models.append(candidate)
-        if len(uint8_models) != 1:
-            raise RuntimeError(f"Expected one UINT8 LiteRT model, but found {len(uint8_models)} in '{output_dir}'.")
-        shutil.copy2(uint8_models[0], output_file)
-    if (metadata or {}).get("args", {}).get("separate_outputs", False):
-        _reorder_separated_outputs(output_file)
+            if details and all(item["dtype"] == io_dtype for item in details):
+                quantized_models.append(candidate)
+        if len(quantized_models) != 1:
+            raise RuntimeError(
+                f"Expected one {quant_tag.upper()} LiteRT model, but found {len(quantized_models)} in '{output_dir}'."
+            )
+        shutil.copy2(quantized_models[0], output_file)
+    _finalize_mcu_model(output_file, metadata, io_dtype)
     _embed_metadata(output_file, metadata)
     return output_file
 
