@@ -1,0 +1,11 @@
+#classes
+path: /home/lumeng/workspace/Datasets/Military_Objects
+train: train
+val: val
+test: test
+
+names:
+  0: tank
+  1: drone
+  2: people
+  3: soldier

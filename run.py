@@ -77,7 +77,7 @@ class YoloDetector:
         for i, r in enumerate(results):
             r.save(filename=f"track_result_{i}.jpg")
 
-    def val(self, imgsz=640, data_path=None, batch=8, task=None):
+    def val(self, imgsz=640, data_path=None, batch=8, task=None,plots = None):
         """
         val model,if data_path is not None,val model with data_path else val model after training on val set in XXX.yaml cfg file
         """
@@ -85,14 +85,14 @@ class YoloDetector:
         if task:
             val_kwargs["task"] = task
         self.model.val(
-            save_json=True, data=data_path, imgsz=imgsz, batch=batch, **val_kwargs
+            save_json=True, data=data_path, imgsz=imgsz, batch=batch,plots=plots, **val_kwargs
         )
 
     def export(self, f="onnx", batch=1, dynamic=False, imgsz=(1920, 1080)):
         if f == 'rknn':
             self.model.export(format=f, dynamic=dynamic,
                               batch=batch, imgsz=imgsz, device=self.device, name='rk3588')
-        self.model.export(format=f, dynamic=dynamic, batch=batch, imgsz=imgsz)
+        self.model.export(format=f, dynamic=dynamic, batch=batch, imgsz=imgsz,device=self.device)
         # if format == "onnx":
         #     model = onnx.load(path)
         #     meta = model.metadata_props.add()
@@ -207,7 +207,7 @@ def parse_args():
                             default=640, help="image size for val")
     val_parser.add_argument("--batch", type=int,
                             default=8, help="Batch size for val")
-
+    val_parser.add_argument("--plots",type=bool,default=True,help="Plotting result PR curve and statistic table")
     # Export command
     export_parser = subparsers.add_parser(
         "export", help="Export the model to ONNX format"
@@ -251,7 +251,7 @@ def run(args):
         )
     elif args.command == "val":
         model.val(data_path=args.data, imgsz=args.imgsz,
-                  batch=args.batch, task=args.task)
+                  batch=args.batch, task=args.task,plots=args.plots)
 
     elif args.command == "export":
         model.export(
