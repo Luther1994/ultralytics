@@ -488,3 +488,871 @@ python run.py --weights=model.pt export --format litert \
 
 通过核心 Python API 导出时，`separate_outputs=False`、`export_hw_optimized=False` 和
 `uint8_io_dtype=False` 本来就是默认值。因此除 M55M1 专用 `run.py` 默认行为外，官方调用方式保持兼容。
+
+## 16. 关键代码修改前后对比
+
+本节中的“修改前”均来自 `official-latest@344ce86667693149baad3150218db2f84db218b7`，“修改后”均来自
+`deve@9d20bc1c44fd28d9018854297daf4efd351a8914`。为便于阅读，只省略与 M55M1 无关且前后完全相同的上下文。
+
+### 16.1 导出配置参数
+
+文件：`ultralytics/cfg/default.yaml`
+
+修改前：
+
+```yaml
+workspace: # (float, optional) engine (TensorRT) only
+nms: False # (bool) fuse NMS into exported model when backend supports
+
+# Hyperparameters
+```
+
+修改后：
+
+```yaml
+workspace: # (float, optional) engine (TensorRT) only
+nms: False # (bool) fuse NMS into exported model when backend supports
+separate_outputs: False # LiteRT detect only; export 3 box and 3 class tensors
+export_hw_optimized: False # LiteRT only; replace C2f split with parallel convolutions
+uint8_io_dtype: False # LiteRT static PTQ only; use UINT8 instead of INT8 I/O
+
+# Hyperparameters
+```
+
+文件：`ultralytics/cfg/__init__.py`
+
+修改前：
+
+```python
+CFG_BOOL_KEYS = frozenset(
+    {
+        # ... other boolean keys ...
+        "end2end",
+        "cls_remap",
+    }
+)
+```
+
+修改后：
+
+```python
+CFG_BOOL_KEYS = frozenset(
+    {
+        # ... other boolean keys ...
+        "end2end",
+        "cls_remap",
+        "separate_outputs",
+        "export_hw_optimized",
+        "uint8_io_dtype",
+    }
+)
+```
+
+### 16.2 LiteRT 参数白名单和约束
+
+文件：`ultralytics/engine/exporter.py`
+
+修改前：
+
+```python
+["LiteRT", "litert", ".tflite", True, False,
+ ["batch", "quantize", "data", "fraction"], "litert"]
+```
+
+修改后：
+
+```python
+[
+    "LiteRT",
+    "litert",
+    ".tflite",
+    True,
+    False,
+    [
+        "batch",
+        "quantize",
+        "data",
+        "fraction",
+        "separate_outputs",
+        "export_hw_optimized",
+        "uint8_io_dtype",
+    ],
+    "litert",
+]
+```
+
+修改前没有 M55M1 参数校验，完成通用格式检查后直接继续处理模型：
+
+```python
+validate_args(fmt, self.args, fmt_keys)
+# ... checks for other export formats ...
+if not hasattr(model, "names"):
+    model.names = default_class_names()
+```
+
+修改后增加：
+
+```python
+validate_args(fmt, self.args, fmt_keys)
+# ... checks for other export formats ...
+if self.args.separate_outputs:
+    head = model.model[-1]
+    if model.task != "detect" or not isinstance(head, Detect) or head.nl != 3:
+        raise ValueError(
+            "'separate_outputs=True' requires a detection model "
+            "with a three-level Detect head."
+        )
+    if self.args.nms:
+        raise ValueError(
+            "'separate_outputs=True' exports raw head tensors "
+            "and is incompatible with 'nms=True'."
+        )
+    if getattr(model, "end2end", False):
+        model.end2end = False
+        LOGGER.warning(
+            "Separate-output export requires the one-to-many Detect head, "
+            "disabling end2end mode."
+        )
+if self.args.uint8_io_dtype and self.args.quantize != 8:
+    raise ValueError(
+        "'uint8_io_dtype=True' requires LiteRT static PTQ with 'quantize=8'."
+    )
+if not hasattr(model, "names"):
+    model.names = default_class_names()
+```
+
+### 16.3 Detect Head 六输出
+
+文件：`ultralytics/nn/modules/head.py`
+
+修改前的类状态不包含 `separate_outputs`：
+
+```python
+dynamic = False
+export = False
+format = None
+max_det = 300
+agnostic_nms = False
+shape = None
+anchors = torch.empty(0)
+strides = torch.empty(0)
+legacy = False
+xyxy = False
+```
+
+修改后增加：
+
+```python
+dynamic = False
+export = False
+format = None
+max_det = 300
+agnostic_nms = False
+shape = None
+anchors = torch.empty(0)
+strides = torch.empty(0)
+legacy = False
+xyxy = False
+separate_outputs = False
+```
+
+修改前的 `Detect.forward()`：
+
+```python
+def forward(self, x: list[torch.Tensor]):
+    preds = self.forward_head(x, **self.one2many)
+    if self.end2end:
+        x_detach = [xi.detach() for xi in x]
+        one2one = self.forward_head(x_detach, **self.one2one)
+        preds = {"one2many": preds, "one2one": one2one}
+    if self.training:
+        return preds
+    y = self._inference(preds["one2one"] if self.end2end else preds)
+    if self.end2end:
+        y = self.postprocess(y.permute(0, 2, 1))
+    return y if self.export else (y, preds)
+```
+
+修改后的 `Detect.forward()`：
+
+```python
+def forward(self, x: list[torch.Tensor]):
+    if self.export and self.separate_outputs:
+        boxes = [
+            self.one2many["box_head"][i](x[i]).flatten(2).transpose(1, 2)
+            for i in range(self.nl)
+        ]
+        scores = [
+            self.one2many["cls_head"][i](x[i]).flatten(2).transpose(1, 2)
+            for i in range(self.nl)
+        ]
+        return boxes + scores
+    preds = self.forward_head(x, **self.one2many)
+    if self.end2end:
+        x_detach = [xi.detach() for xi in x]
+        one2one = self.forward_head(x_detach, **self.one2one)
+        preds = {"one2many": preds, "one2one": one2one}
+    if self.training:
+        return preds
+    y = self._inference(preds["one2one"] if self.end2end else preds)
+    if self.end2end:
+        y = self.postprocess(y.permute(0, 2, 1))
+    return y if self.export else (y, preds)
+```
+
+### 16.4 C2f 无 Split 路径
+
+文件：`ultralytics/nn/modules/block.py`
+
+修改前只有标准 `forward()` 和 `forward_split()`：
+
+```python
+def forward(self, x: torch.Tensor) -> torch.Tensor:
+    y = list(self.cv1(x).chunk(2, 1))
+    y.extend(m(y[-1]) for m in self.m)
+    return self.cv2(torch.cat(y, 1))
+
+def forward_split(self, x: torch.Tensor) -> torch.Tensor:
+    y = self.cv1(x).split((self.c, self.c), 1)
+    y = [y[0], y[1]]
+    y.extend(m(y[-1]) for m in self.m)
+    return self.cv2(torch.cat(y, 1))
+```
+
+修改后保留上述实现，并增加：
+
+```python
+def forward_hw_optimized(self, x: torch.Tensor) -> torch.Tensor:
+    """Run fused C2f with two parallel convolutions instead of a channel split."""
+    if not hasattr(self, "cv1_1"):
+        if hasattr(self.cv1, "bn"):
+            raise RuntimeError(
+                "C2f.forward_hw_optimized() requires a fused model"
+            )
+        conv = self.cv1.conv
+        kwargs = {
+            "kernel_size": conv.kernel_size,
+            "stride": conv.stride,
+            "padding": conv.padding,
+            "dilation": conv.dilation,
+            "groups": conv.groups,
+            "bias": True,
+            "padding_mode": conv.padding_mode,
+        }
+        self.cv1_1 = (
+            nn.Conv2d(conv.in_channels, self.c, **kwargs)
+            .to(device=conv.weight.device, dtype=conv.weight.dtype)
+            .requires_grad_(False)
+        )
+        self.cv1_2 = (
+            nn.Conv2d(conv.in_channels, self.c, **kwargs)
+            .to(device=conv.weight.device, dtype=conv.weight.dtype)
+            .requires_grad_(False)
+        )
+        with torch.no_grad():
+            self.cv1_1.weight.copy_(conv.weight[: self.c])
+            self.cv1_2.weight.copy_(conv.weight[self.c :])
+            self.cv1_1.bias.copy_(conv.bias[: self.c])
+            self.cv1_2.bias.copy_(conv.bias[self.c :])
+    y = [self.cv1.act(self.cv1_1(x)), self.cv1.act(self.cv1_2(x))]
+    y.extend(m(y[-1]) for m in self.m)
+    return self.cv2(torch.cat(y, 1))
+```
+
+### 16.5 Exporter 把参数写入导出副本
+
+文件：`ultralytics/engine/exporter.py`
+
+修改前：
+
+```python
+if isinstance(m, (Detect, RTDETRDecoder)):
+    m.dynamic = self.args.dynamic
+    m.export = True
+    m.format = self.args.format
+    # ... common Detect setup ...
+elif isinstance(m, C2f) and not is_tf_format:
+    m.forward = m.forward_split
+```
+
+修改后：
+
+```python
+if isinstance(m, (Detect, RTDETRDecoder)):
+    m.dynamic = self.args.dynamic
+    m.export = True
+    m.format = self.args.format
+    if isinstance(m, Detect):
+        m.separate_outputs = self.args.separate_outputs
+    # ... common Detect setup ...
+elif isinstance(m, C2f):
+    if self.args.export_hw_optimized:
+        m.forward = m.forward_hw_optimized
+    elif not is_tf_format:
+        m.forward = m.forward_split
+```
+
+### 16.6 ONNX 六输出名称
+
+文件：`ultralytics/engine/exporter.py`
+
+修改前：
+
+```python
+output_names = (
+    ["output0", "output1"]
+    if self.model.task == "segment"
+    else ["output0"]
+)
+```
+
+修改后：
+
+```python
+output_names = (
+    [f"output{i}" for i in range(6)]
+    if self.args.separate_outputs
+    else ["output0", "output1"]
+    if self.model.task == "segment"
+    else ["output0"]
+)
+```
+
+### 16.7 INT8 模型边界类型
+
+文件：`ultralytics/utils/export/litert.py`
+
+修改前，静态量化始终把模型输入和输出排除在量化 recipe 之外，因此图边界保持 FP32：
+
+```python
+qt.load_quantization_recipe(
+    recipe.static_wi8_ai8() if static_int8 else recipe.static_wi8_ai16()
+)
+for op in (qtyping.TFLOperationName.INPUT, qtyping.TFLOperationName.OUTPUT):
+    qt.update_quantization_recipe(
+        regex=".*",
+        operation_name=op,
+        algorithm_key=recipe.AlgorithmName.NO_QUANTIZE,
+    )
+result = qt.calibrate({"serving_default": calib_samples})
+qt.quantize(calibration_result=result).export_model(
+    str(tflite_file), overwrite=True
+)
+```
+
+修改后，普通导出仍保持 FP32 边界，但 M55M1 六输出静态 INT8 路径保留 INT8 模型 I/O：
+
+```python
+qt.load_quantization_recipe(
+    recipe.static_wi8_ai8() if static_int8 else recipe.static_wi8_ai16()
+)
+if not (static_int8 and separate_outputs):
+    for op in (
+        qtyping.TFLOperationName.INPUT,
+        qtyping.TFLOperationName.OUTPUT,
+    ):
+        qt.update_quantization_recipe(
+            regex=".*",
+            operation_name=op,
+            algorithm_key=recipe.AlgorithmName.NO_QUANTIZE,
+        )
+result = qt.calibrate({"serving_default": calib_samples})
+qt.quantize(calibration_result=result).export_model(
+    str(tflite_file), overwrite=True
+)
+```
+
+### 16.8 LiteRT INT8/UINT8 导出分流
+
+文件：`ultralytics/engine/exporter.py`
+
+修改前，LiteRT 只有 `litert_torch` 路径：
+
+```python
+from ultralytics.utils.export.litert import torch2litert
+
+return torch2litert(
+    self.model,
+    self.im,
+    self.file,
+    quantize=self.args.quantize,
+    calibration_dataset=self.get_int8_calibration_dataloader(prefix)
+    if self.args.quantize in {8, "w8a16"}
+    else None,
+    metadata=self.metadata,
+    prefix=prefix,
+)
+```
+
+修改后增加 UINT8 的 ONNX → onnx2tf 分支，默认 INT8 路径保持 `litert_torch`：
+
+```python
+from ultralytics.utils.export.litert import onnx2litert_uint8, torch2litert
+
+if self.args.uint8_io_dtype:
+    self.args.simplify = True
+    return onnx2litert_uint8(
+        self.export_onnx(),
+        self.file,
+        images=self.get_int8_calibration_images(prefix),
+        metadata=self.metadata,
+        prefix=prefix,
+    )
+
+return torch2litert(
+    self.model,
+    self.im,
+    self.file,
+    quantize=self.args.quantize,
+    calibration_dataset=self.get_int8_calibration_dataloader(prefix)
+    if self.args.quantize in {8, "w8a16"}
+    else None,
+    metadata=self.metadata,
+    prefix=prefix,
+)
+```
+
+同时新增校准图片收集方法，把 DataLoader 的 NCHW uint8 图片转换为 onnx2tf 使用的 BHWC float32：
+
+```python
+def get_int8_calibration_images(self, prefix="") -> np.ndarray:
+    images = [
+        batch["img"]
+        for batch in self.get_int8_calibration_dataloader(prefix)
+    ]
+    return (
+        torch.nn.functional.interpolate(
+            torch.cat(images, 0).float(), size=self.imgsz
+        )
+        .permute(0, 2, 3, 1)
+        .numpy()
+        .astype(np.float32)
+    )
+```
+
+### 16.9 onnx2tf I/O 类型选择
+
+文件：`ultralytics/utils/export/tensorflow.py`
+
+修改前的函数签名和转换调用：
+
+```python
+def onnx2saved_model(
+    onnx_file: str,
+    output_dir: Path | str,
+    quantize: int | str | None = None,
+    images: np.ndarray | None = None,
+    disable_group_convolution: bool = False,
+    cuda: bool = False,
+    prefix: str = "",
+):
+    # ... prepare TensorFlow and calibration data ...
+    keras_model = onnx2tf.convert(
+        input_onnx_file_path=onnx_file,
+        output_folder_path=str(output_dir),
+        not_use_onnxsim=True,
+        verbosity="error",
+        output_integer_quantized_tflite=use_int8,
+        custom_input_op_name_np_data_path=np_data,
+        enable_batchmatmul_unfold=not use_int8,
+        output_signaturedefs=True,
+        disable_group_convolution=disable_group_convolution,
+    )
+```
+
+修改后增加 `uint8_io_dtype`，并兼容 onnx2tf 新旧参数名称：
+
+```python
+def onnx2saved_model(
+    onnx_file: str,
+    output_dir: Path | str,
+    quantize: int | str | None = None,
+    images: np.ndarray | None = None,
+    uint8_io_dtype: bool = False,
+    disable_group_convolution: bool = False,
+    cuda: bool = False,
+    prefix: str = "",
+):
+    # ... prepare TensorFlow and calibration data ...
+    io_quant_dtype = "uint8" if uint8_io_dtype else "int8"
+    quant_dtype_args = (
+        {
+            "input_quant_dtype": io_quant_dtype,
+            "output_quant_dtype": io_quant_dtype,
+        }
+        if "input_quant_dtype" in inspect.signature(onnx2tf.convert).parameters
+        else {"input_output_quant_dtype": io_quant_dtype}
+    )
+    keras_model = onnx2tf.convert(
+        input_onnx_file_path=onnx_file,
+        output_folder_path=str(output_dir),
+        not_use_onnxsim=True,
+        verbosity="error",
+        output_integer_quantized_tflite=use_int8,
+        quant_type="per-tensor" if uint8_io_dtype else "per-channel",
+        copy_onnx_input_output_names_to_tflite=uint8_io_dtype,
+        custom_input_op_name_np_data_path=np_data,
+        enable_batchmatmul_unfold=not use_int8,
+        output_signaturedefs=True,
+        disable_group_convolution=disable_group_convolution,
+        **quant_dtype_args,
+    )
+```
+
+### 16.10 UINT8 文件筛选和六输出重排
+
+文件：`ultralytics/utils/export/litert.py`
+
+修改前不存在 UINT8 专用导出和重排函数。
+
+修改后新增：
+
+```python
+def _reorder_separated_outputs(file: Path) -> None:
+    import flatbuffers
+    from tensorflow.lite.python import schema_py_generated as schema
+
+    model = schema.ModelT.InitFromObj(
+        schema.Model.GetRootAsModel(file.read_bytes(), 0)
+    )
+    subgraph = model.subgraphs[0]
+
+    def output_index(tensor_index: int) -> int:
+        name = subgraph.tensors[tensor_index].name
+        name = name.decode() if isinstance(name, bytes) else name
+        match = re.search(r":(\d+)$", name)
+        return int(match.group(1)) if match else -1
+
+    output_indices = [
+        output_index(tensor_index) for tensor_index in subgraph.outputs
+    ]
+    if set(output_indices) != set(range(6)):
+        raise RuntimeError(
+            "Cannot restore separated output order from TFLite tensor names: "
+            f"{output_indices}."
+        )
+    subgraph.outputs = [
+        tensor for _, tensor in sorted(zip(output_indices, subgraph.outputs))
+    ]
+    builder = flatbuffers.Builder(0)
+    packed_model = model.Pack(builder)
+    builder.Finish(packed_model, file_identifier=b"TFL3")
+    file.write_bytes(builder.Output())
+
+
+def onnx2litert_uint8(
+    onnx_file: str | Path,
+    file: str | Path,
+    images,
+    metadata: dict | None,
+    prefix: str,
+) -> Path:
+    import numpy as np
+    from ultralytics.utils.export.tensorflow import onnx2saved_model
+
+    file = Path(file)
+    output_file = file.with_name(f"{file.stem}_uint8.tflite")
+    with tempfile.TemporaryDirectory(
+        prefix=f"{file.stem}_uint8_", dir=file.parent
+    ) as temp_dir:
+        output_dir = Path(temp_dir) / "saved_model"
+        onnx2saved_model(
+            str(onnx_file),
+            output_dir,
+            quantize=8,
+            images=images,
+            uint8_io_dtype=True,
+            prefix=prefix,
+        )
+        from ai_edge_litert.interpreter import Interpreter
+
+        uint8_models = []
+        for candidate in output_dir.rglob("*.tflite"):
+            interpreter = Interpreter(model_path=str(candidate))
+            interpreter.allocate_tensors()
+            details = (
+                interpreter.get_input_details()
+                + interpreter.get_output_details()
+            )
+            if details and all(item["dtype"] == np.uint8 for item in details):
+                uint8_models.append(candidate)
+        if len(uint8_models) != 1:
+            raise RuntimeError(
+                f"Expected one UINT8 LiteRT model, but found "
+                f"{len(uint8_models)} in '{output_dir}'."
+            )
+        shutil.copy2(uint8_models[0], output_file)
+    if (metadata or {}).get("args", {}).get("separate_outputs", False):
+        _reorder_separated_outputs(output_file)
+    _embed_metadata(output_file, metadata)
+    return output_file
+```
+
+### 16.11 `run.py` 导出接口和 CLI
+
+修改前，`YoloDetector.export()` 不接受量化或 M55M1 参数：
+
+```python
+def export(self, f="onnx", batch=1, dynamic=False, imgsz=(1920, 1080)):
+    if f == "rknn":
+        self.model.export(
+            format=f,
+            dynamic=dynamic,
+            batch=batch,
+            imgsz=imgsz,
+            device=self.device,
+            name="rk3588",
+        )
+    self.model.export(
+        format=f,
+        dynamic=dynamic,
+        batch=batch,
+        imgsz=imgsz,
+        device=self.device,
+    )
+```
+
+修改后：
+
+```python
+def export(
+    self,
+    f="onnx",
+    batch=1,
+    dynamic=False,
+    imgsz=(1920, 1080),
+    quantize=False,
+    data=None,
+    fraction=1.0,
+    separate_outputs=True,
+    export_hw_optimized=True,
+    uint8_io_dtype=False,
+    device=None,
+):
+    if uint8_io_dtype and not quantize:
+        raise ValueError("--uint8_io_dtype requires --quantize")
+
+    is_litert = f.lower() in {"litert", "tflite", "tfjs"}
+    export_kwargs = {
+        "format": f,
+        "dynamic": dynamic,
+        "batch": batch,
+        "imgsz": imgsz,
+        "device": "cpu" if is_litert else device or self.device,
+        "quantize": 8 if quantize else None,
+        "data": data,
+        "fraction": fraction,
+    }
+    if is_litert:
+        export_kwargs.update(
+            separate_outputs=separate_outputs,
+            export_hw_optimized=export_hw_optimized,
+            uint8_io_dtype=uint8_io_dtype,
+        )
+    elif uint8_io_dtype:
+        raise ValueError(
+            "--uint8_io_dtype is only supported for LiteRT export"
+        )
+    if f == "rknn":
+        export_kwargs["name"] = "rk3588"
+    self.model.export(**export_kwargs)
+```
+
+`official-latest` 的 CLI 中虽然存在三个占位参数，但使用了无效的 `type=bool` 与 `action=store_false` 组合，
+也没有把解析结果传给 `YoloDetector.export()`：
+
+```python
+export_parser.add_argument(
+    "--separate_outputs",
+    type=bool,
+    action="store_false",
+)
+export_parser.add_argument(
+    "--export_hw_optimized",
+    type=bool,
+    action="store_false",
+)
+export_parser.add_argument(
+    "--uint8_io_dtype",
+    type=bool,
+    action="store_false",
+)
+
+# Parsed values were not forwarded.
+model.export(
+    args.format,
+    batch=args.batch,
+    dynamic=args.dynamic,
+    imgsz=args.imgsz,
+)
+```
+
+修改后使用标准布尔开关，并增加 PTQ 校准参数：
+
+```python
+export_parser.add_argument("--quantize", action="store_true")
+export_parser.add_argument("--data", type=str, default=None)
+export_parser.add_argument("--fraction", type=float, default=1.0)
+
+separate_outputs_group = export_parser.add_mutually_exclusive_group()
+separate_outputs_group.add_argument(
+    "--separate_outputs",
+    dest="separate_outputs",
+    action="store_true",
+)
+separate_outputs_group.add_argument(
+    "--no_separate_outputs",
+    dest="separate_outputs",
+    action="store_false",
+)
+export_parser.set_defaults(separate_outputs=True)
+
+hw_optimized_group = export_parser.add_mutually_exclusive_group()
+hw_optimized_group.add_argument(
+    "--export_hw_optimized",
+    dest="export_hw_optimized",
+    action="store_true",
+)
+hw_optimized_group.add_argument(
+    "--no_export_hw_optimized",
+    dest="export_hw_optimized",
+    action="store_false",
+)
+export_parser.set_defaults(export_hw_optimized=True)
+
+export_parser.add_argument("--uint8_io_dtype", action="store_true")
+export_parser.add_argument(
+    "--device",
+    type=str,
+    default=argparse.SUPPRESS,
+)
+
+model.export(
+    args.format,
+    batch=args.batch,
+    dynamic=args.dynamic,
+    imgsz=args.imgsz,
+    quantize=args.quantize,
+    data=args.data,
+    fraction=args.fraction,
+    separate_outputs=args.separate_outputs,
+    export_hw_optimized=args.export_hw_optimized,
+    uint8_io_dtype=args.uint8_io_dtype,
+    device=args.device,
+)
+```
+
+### 16.12 PC 后处理文件
+
+文件：`ultralytics/utils/postprocess_utils.py`
+
+修改前该文件不存在。
+
+修改后新增的核心实现：
+
+```python
+def decode_bbox(
+    preds: Sequence[torch.Tensor],
+    img_shape: Sequence[int],
+    device: torch.device | str | None = None,
+    num_classes: int | None = None,
+) -> torch.Tensor:
+    if len(preds) != 6:
+        raise ValueError(
+            f"Expected 6 separated Detect outputs, but received {len(preds)}."
+        )
+    if len(img_shape) < 2:
+        raise ValueError(
+            "Expected an image shape ending in (height, width), but received "
+            f"{tuple(img_shape)}."
+        )
+
+    first = preds[0]
+    target_device = device or (
+        first.device if isinstance(first, torch.Tensor) else "cpu"
+    )
+    outputs = [torch.as_tensor(pred, device=target_device) for pred in preds]
+    if any(pred.ndim != 3 for pred in outputs):
+        raise ValueError(
+            "Expected every output to have shape (B, A, C), but got "
+            f"{[tuple(x.shape) for x in outputs]}."
+        )
+    if any(not torch.is_floating_point(pred) for pred in outputs):
+        raise ValueError(
+            "Separated outputs must be dequantized to floating point "
+            "before decoding."
+        )
+
+    boxes, scores = outputs[:3], outputs[3:]
+    batch_sizes = {pred.shape[0] for pred in outputs}
+    reg_channels = {pred.shape[2] for pred in boxes}
+    class_channels = {pred.shape[2] for pred in scores}
+    if (
+        len(batch_sizes) != 1
+        or len(reg_channels) != 1
+        or len(class_channels) != 1
+    ):
+        raise ValueError(
+            f"Inconsistent separated output shapes: "
+            f"{[tuple(x.shape) for x in outputs]}."
+        )
+    reg_channels = reg_channels.pop()
+    inferred_classes = class_channels.pop()
+    if reg_channels % 4:
+        raise ValueError(
+            f"Box output channels must be divisible by 4, "
+            f"but received {reg_channels}."
+        )
+    if num_classes is not None and inferred_classes != num_classes:
+        raise ValueError(
+            f"Expected {num_classes} class channels, "
+            f"but received {inferred_classes}."
+        )
+
+    height, width = int(img_shape[-2]), int(img_shape[-1])
+    levels = []
+    for box, score in zip(boxes, scores):
+        if box.shape[1] != score.shape[1]:
+            raise ValueError(
+                f"Box and class anchor counts differ: "
+                f"{box.shape[1]} and {score.shape[1]}."
+            )
+        stride = round(math.sqrt(height * width / box.shape[1]))
+        if stride < 1 or (height // stride) * (width // stride) != box.shape[1]:
+            raise ValueError(
+                f"Cannot infer a valid feature stride from {box.shape[1]} "
+                f"anchors and {(height, width)} input."
+            )
+        levels.append((stride, box, score))
+    levels.sort(key=lambda x: x[0])
+
+    box = (
+        torch.cat([level[1] for level in levels], 1)
+        .transpose(1, 2)
+        .contiguous()
+    )
+    score = (
+        torch.cat([level[2] for level in levels], 1)
+        .transpose(1, 2)
+        .contiguous()
+    )
+    reg_max = reg_channels // 4
+    features = [
+        box.new_zeros((1, 1, height // stride, width // stride))
+        for stride, _, _ in levels
+    ]
+    anchors, strides = (
+        x.transpose(0, 1)
+        for x in make_anchors(features, [x[0] for x in levels], 0.5)
+    )
+    dfl = (
+        DFL(reg_max).to(device=box.device, dtype=box.dtype)
+        if reg_max > 1
+        else torch.nn.Identity()
+    )
+    dbox = (
+        dist2bbox(dfl(box), anchors.unsqueeze(0), xywh=True, dim=1)
+        * strides
+    )
+    return torch.cat((dbox, score.sigmoid()), 1)
+```
