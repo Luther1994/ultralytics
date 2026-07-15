@@ -92,6 +92,7 @@ workspace: # (float, optional) engine (TensorRT) only; workspace size in GiB, e.
 nms: False # (bool) fuse NMS into exported model when backend supports; if True, conf/iou apply (agnostic_nms except coreml)
 separate_outputs: False # (bool) LiteRT detect only; export 3 box and 3 class tensors for MCU postprocessing
 export_hw_optimized: False # (bool) LiteRT only; replace C2f channel split with parallel convolutions for MCU NPUs
+uint8_io_dtype: False # (bool) LiteRT static PTQ only; use UINT8 instead of INT8 model input/output tensors
 
 # Hyperparameters ------------------------------------------------------------------------------------------------------
 lr0: 0.01 # (float) initial learning rate (SGD=1e-2, Adam/AdamW=1e-3)

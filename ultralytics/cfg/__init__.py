@@ -295,6 +295,7 @@ CFG_BOOL_KEYS = frozenset(
         "cls_remap",
         "separate_outputs",
         "export_hw_optimized",
+        "uint8_io_dtype",
     }
 )
 CFG_STR_KEYS = frozenset({"optimizer", "split", "copy_paste_mode", "auto_augment"})

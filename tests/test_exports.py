@@ -146,12 +146,53 @@ def test_quantize_canonicalization():
 def test_litert_mcu_export_arguments():
     """Check LiteRT accepts the M55M1 graph-shaping arguments and validates them as booleans."""
     litert_args = dict(zip(export_formats()["Argument"], export_formats()["Arguments"]))["litert"]
-    assert {"separate_outputs", "export_hw_optimized"} <= set(litert_args)
-    cfg = get_cfg(overrides={"separate_outputs": True, "export_hw_optimized": True})
-    assert cfg.separate_outputs and cfg.export_hw_optimized
-    for arg in ("separate_outputs", "export_hw_optimized"):
+    assert {"separate_outputs", "export_hw_optimized", "uint8_io_dtype"} <= set(litert_args)
+    cfg = get_cfg(overrides={"separate_outputs": True, "export_hw_optimized": True, "uint8_io_dtype": True})
+    assert cfg.separate_outputs and cfg.export_hw_optimized and cfg.uint8_io_dtype
+    for arg in ("separate_outputs", "export_hw_optimized", "uint8_io_dtype"):
         with pytest.raises(TypeError, match=arg):
             get_cfg(overrides={arg: "true"})
+
+
+def test_litert_uint8_wrapper(tmp_path, monkeypatch):
+    """Check the onnx2tf compatibility path selects UINT8 I/O and emits one metadata-bearing LiteRT file."""
+    import json
+    import zipfile
+
+    import numpy as np
+
+    import ultralytics.utils.export.litert as litert_export
+    import ultralytics.utils.export.tensorflow as tensorflow_export
+
+    def fake_onnx2saved_model(onnx_file, output_dir, **kwargs):
+        assert onnx_file.endswith("model.onnx")
+        assert kwargs["quantize"] == 8 and kwargs["uint8_io_dtype"]
+        output_dir.mkdir(parents=True)
+        (output_dir / "model_full_integer_quant.tflite").write_bytes(b"tflite")
+
+    class FakeInterpreter:
+        def __init__(self, model_path):
+            self.model_path = model_path
+
+        def allocate_tensors(self):
+            pass
+
+        def get_input_details(self):
+            return [{"dtype": np.uint8}]
+
+        def get_output_details(self):
+            return [{"dtype": np.uint8}] * 6
+
+    monkeypatch.setattr(tensorflow_export, "onnx2saved_model", fake_onnx2saved_model)
+    monkeypatch.setattr("ai_edge_litert.interpreter.Interpreter", FakeInterpreter)
+    reordered = []
+    monkeypatch.setattr(litert_export, "_reorder_separated_outputs", lambda file: reordered.append(file))
+    metadata = {"task": "detect", "args": {"separate_outputs": True}}
+    file = litert_export.onnx2litert_uint8(tmp_path / "model.onnx", tmp_path / "model.pt", [], metadata, "")
+    assert file.name == "model_uint8.tflite"
+    assert reordered == [file]
+    with zipfile.ZipFile(file) as archive:
+        assert json.loads(archive.read("metadata.json"))["task"] == "detect"
 
 
 def test_quantize_deprecation():

@@ -1212,6 +1212,38 @@ def test_separate_detect_outputs_decode_to_standard_predictions():
     assert torch.allclose(actual, expected, atol=1e-5)
 
 
+def test_run_export_ptq_arguments(monkeypatch):
+    """Check run.py maps PTQ flags to INT8 by default and UINT8 only when explicitly requested."""
+    from run import YoloDetector, parse_args
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run.py", "--weights=model.pt", "export", "--format", "litert", "--imgsz", "192", "--quantize"],
+    )
+    args = parse_args()
+    assert args.quantize and not args.uint8_io_dtype
+    assert args.separate_outputs and args.export_hw_optimized
+
+    sys.argv.append("--uint8_io_dtype")
+    args = parse_args()
+    assert args.quantize and args.uint8_io_dtype
+
+    exports = []
+    detector = YoloDetector.__new__(YoloDetector)
+    detector.model = type("Model", (), {"export": lambda _, **kwargs: exports.append(kwargs)})()
+    detector.device = "cuda:0"
+    detector.export(f="litert", imgsz=192, quantize=True)
+    assert exports[-1]["quantize"] == 8 and exports[-1]["device"] == "cpu"
+    assert exports[-1]["separate_outputs"] and exports[-1]["export_hw_optimized"]
+    assert not exports[-1]["uint8_io_dtype"]
+
+    detector.export(f="litert", imgsz=192, quantize=True, uint8_io_dtype=True)
+    assert exports[-1]["uint8_io_dtype"]
+    with pytest.raises(ValueError, match="requires --quantize"):
+        detector.export(f="litert", imgsz=192, uint8_io_dtype=True)
+
+
 @pytest.mark.skipif(not ONLINE, reason="environment is offline")
 def test_hub():
     """Test Ultralytics HUB functionalities."""

@@ -197,6 +197,7 @@ All [Ultralytics YOLO models](../models/index.md) support export out of the box.
 | `device`              | `str`            | `None`         | Specifies the device for exporting. LiteRT export runs on CPU (`device=cpu`).                                                                                                                                                                                                                                                                                                                                      |
 | `separate_outputs`    | `bool`           | `False`        | Detection models with a three-level Detect head only. Exports three box-regression tensors followed by three class-logit tensors for MCU-side decoding. Static INT8 export uses INT8 model I/O. Incompatible with `nms=True`.                                                                                                                                                                                      |
 | `export_hw_optimized` | `bool`           | `False`        | Replaces C2f channel splits with numerically equivalent parallel convolutions for MCU NPU compilers.                                                                                                                                                                                                                                                                                                               |
+| `uint8_io_dtype`      | `bool`           | `False`        | LiteRT static PTQ only. Uses UINT8 NHWC input and UINT8 outputs through the onnx2tf compatibility path. Requires `quantize=8`; leave disabled for the current Nuvoton M55M1 demo.                                                                                                                                                                                                                                  |
 
 !!! note "FP16 precision"
 
@@ -229,6 +230,26 @@ model.export(
 `nms=True`, and disables an end-to-end head when present. Use a representative calibration dataset covering the actual
 camera and lighting conditions. The generated `.tflite` can then be compiled with the Nuvoton-provided Arm Vela
 configuration for the target Ethos-U55.
+
+The repository `run.py` enables the M55M1 six-output and split-free C2f paths by default. Add `--quantize` to run static
+PTQ; the default boundary type is INT8:
+
+```bash
+python run.py --weights=runs/detect/train/weights/best.pt --device=cpu \
+    export --format=litert --imgsz=192 --quantize --data=coco128.yaml
+```
+
+Only add `--uint8_io_dtype` when the consuming runtime explicitly requires UINT8 input/output tensors:
+
+```bash
+python run.py --weights=runs/detect/train/weights/best.pt --device=cpu \
+    export --format=litert --imgsz=192 --quantize --uint8_io_dtype --data=coco128.yaml
+```
+
+The current Nuvoton M55M1 demo expects INT8 input/output tensors, so its compatible setting is the default
+`uint8_io_dtype=False`. This default path uses an INT8 NCHW input. UINT8 export uses the onnx2tf compatibility path,
+adds TensorFlow export dependencies, and changes the model input to UINT8 NHWC. Both separated-output paths keep the
+six outputs ordered as three box tensors followed by three class tensors.
 
 For PC verification, dequantize each interpreter output using its scale and zero point, then reconstruct the standard
 YOLO tensor and run NMS:

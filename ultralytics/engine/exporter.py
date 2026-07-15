@@ -216,7 +216,15 @@ def export_formats():
             ".tflite",
             True,
             False,
-            ["batch", "quantize", "data", "fraction", "separate_outputs", "export_hw_optimized"],
+            [
+                "batch",
+                "quantize",
+                "data",
+                "fraction",
+                "separate_outputs",
+                "export_hw_optimized",
+                "uint8_io_dtype",
+            ],
             "litert",
         ],
     ]
@@ -588,6 +596,8 @@ class Exporter:
             if getattr(model, "end2end", False):
                 model.end2end = False
                 LOGGER.warning("Separate-output export requires the one-to-many Detect head, disabling end2end mode.")
+        if self.args.uint8_io_dtype and self.args.quantize != 8:
+            raise ValueError("'uint8_io_dtype=True' requires LiteRT static PTQ with 'quantize=8'.")
         if not hasattr(model, "names"):
             model.names = default_class_names()
         model.names = check_class_names(model.names)
@@ -905,6 +915,16 @@ class Exporter:
             LOGGER.warning(f"{prefix} >300 images recommended for INT8 calibration, found {n} images.")
         return build_dataloader(dataset, batch=batch, workers=0, drop_last=True)  # required for batch loading
 
+    def get_int8_calibration_images(self, prefix="") -> np.ndarray:
+        """Collect calibration images in BHWC format for onnx2tf static PTQ."""
+        images = [batch["img"] for batch in self.get_int8_calibration_dataloader(prefix)]
+        return (
+            torch.nn.functional.interpolate(torch.cat(images, 0).float(), size=self.imgsz)
+            .permute(0, 2, 3, 1)
+            .numpy()
+            .astype(np.float32)
+        )
+
     @try_export
     def export_torchscript(self, prefix=colorstr("TorchScript:")):
         """Export YOLO model to TorchScript format."""
@@ -940,7 +960,13 @@ class Exporter:
             assert TORCH_1_13, f"'nms=True' ONNX export requires torch>=1.13 (found torch=={TORCH_VERSION})"
 
         f = str(self.file.with_suffix(".onnx"))
-        output_names = ["output0", "output1"] if self.model.task == "segment" else ["output0"]
+        output_names = (
+            [f"output{i}" for i in range(6)]
+            if self.args.separate_outputs
+            else ["output0", "output1"]
+            if self.model.task == "segment"
+            else ["output0"]
+        )
         dynamic = self.args.dynamic
         if dynamic:
             # dynamic = {"images": {0: "batch", 2: "height", 3: "width"}}  # shape(1,3,640,640)
@@ -1102,7 +1128,17 @@ class Exporter:
         ``quantize='w8a32'`` (dynamic/weight-only INT8, int8 weights + FP32 activations, no calibration needed).
         """
         assert MACOS or (LINUX and not ARM64), "LiteRT export only supported on Linux x86 and macOS"
-        from ultralytics.utils.export.litert import torch2litert
+        from ultralytics.utils.export.litert import onnx2litert_uint8, torch2litert
+
+        if self.args.uint8_io_dtype:
+            self.args.simplify = True
+            return onnx2litert_uint8(
+                self.export_onnx(),
+                self.file,
+                images=self.get_int8_calibration_images(prefix),
+                metadata=self.metadata,
+                prefix=prefix,
+            )
 
         return torch2litert(
             self.model,
@@ -1267,15 +1303,7 @@ class Exporter:
             shutil.rmtree(f)  # delete output folder
 
         # Export to TF
-        images = None
-        if self.args.quantize == 8 and self.args.data:
-            images = [batch["img"] for batch in self.get_int8_calibration_dataloader(prefix)]
-            images = (
-                torch.nn.functional.interpolate(torch.cat(images, 0).float(), size=self.imgsz)
-                .permute(0, 2, 3, 1)
-                .numpy()
-                .astype(np.float32)
-            )
+        images = self.get_int8_calibration_images(prefix) if self.args.quantize == 8 and self.args.data else None
 
         # Export to ONNX
         if isinstance(self.model.model[-1], RTDETRDecoder):
@@ -1288,6 +1316,7 @@ class Exporter:
             f,
             quantize=self.args.quantize,
             images=images,
+            uint8_io_dtype=False,
             disable_group_convolution=self.args.format == "edgetpu",
             cuda=self.device.type == "cuda",
             prefix=prefix,

@@ -98,19 +98,45 @@ class YoloDetector:
             **val_kwargs,
         )
 
-    def export(self, f="onnx", batch=1, dynamic=False, imgsz=(1920, 1080)):
-        if f == "rknn":
-            self.model.export(
-                format=f,
-                dynamic=dynamic,
-                batch=batch,
-                imgsz=imgsz,
-                device=self.device,
-                name="rk3588",
+    def export(
+        self,
+        f="onnx",
+        batch=1,
+        dynamic=False,
+        imgsz=(1920, 1080),
+        quantize=False,
+        data=None,
+        fraction=1.0,
+        separate_outputs=True,
+        export_hw_optimized=True,
+        uint8_io_dtype=False,
+        device=None,
+    ):
+        if uint8_io_dtype and not quantize:
+            raise ValueError("--uint8_io_dtype requires --quantize")
+
+        is_litert = f.lower() in {"litert", "tflite", "tfjs"}
+        export_kwargs = {
+            "format": f,
+            "dynamic": dynamic,
+            "batch": batch,
+            "imgsz": imgsz,
+            "device": "cpu" if is_litert else device or self.device,
+            "quantize": 8 if quantize else None,
+            "data": data,
+            "fraction": fraction,
+        }
+        if is_litert:
+            export_kwargs.update(
+                separate_outputs=separate_outputs,
+                export_hw_optimized=export_hw_optimized,
+                uint8_io_dtype=uint8_io_dtype,
             )
-        self.model.export(
-            format=f, dynamic=dynamic, batch=batch, imgsz=imgsz, device=self.device
-        )
+        elif uint8_io_dtype:
+            raise ValueError("--uint8_io_dtype is only supported for LiteRT export")
+        if f == "rknn":
+            export_kwargs["name"] = "rk3588"
+        self.model.export(**export_kwargs)
         # if format == "onnx":
         #     model = onnx.load(path)
         #     meta = model.metadata_props.add()
@@ -243,22 +269,52 @@ def parse_args():
         "--imgsz", type=parse_imgsz, default=(1088, 640), help="input image shape."
     )
     export_parser.add_argument(
-        "--separate_outputs",
-        type=bool,
-        action="store_false",
-        help="Separate detect output into 6 origin outputs.",
+        "--quantize", action="store_true", help="Apply static PTQ during export."
     )
     export_parser.add_argument(
-        "--export_hw_optimized",
-        type=bool,
-        action="store_false",
-        help="Modify CF2,delete chunk/split",
+        "--data", type=str, default=None, help="Dataset YAML used for PTQ calibration."
     )
+    export_parser.add_argument(
+        "--fraction",
+        type=float,
+        default=1.0,
+        help="Fraction of the calibration dataset used for PTQ.",
+    )
+    separate_outputs_group = export_parser.add_mutually_exclusive_group()
+    separate_outputs_group.add_argument(
+        "--separate_outputs",
+        dest="separate_outputs",
+        action="store_true",
+        help="Export three box and three class tensors (enabled by default).",
+    )
+    separate_outputs_group.add_argument(
+        "--no_separate_outputs",
+        dest="separate_outputs",
+        action="store_false",
+        help="Disable the M55M1 six-output export path.",
+    )
+    export_parser.set_defaults(separate_outputs=True)
+    hw_optimized_group = export_parser.add_mutually_exclusive_group()
+    hw_optimized_group.add_argument(
+        "--export_hw_optimized",
+        dest="export_hw_optimized",
+        action="store_true",
+        help="Enable the split-free C2f export path (enabled by default).",
+    )
+    hw_optimized_group.add_argument(
+        "--no_export_hw_optimized",
+        dest="export_hw_optimized",
+        action="store_false",
+        help="Disable the M55M1 split-free C2f export path.",
+    )
+    export_parser.set_defaults(export_hw_optimized=True)
     export_parser.add_argument(
         "--uint8_io_dtype",
-        type=bool,
-        action="store_false",
-        help="Set input/output date type to be uint8 while quantize",
+        action="store_true",
+        help="Use UINT8 instead of INT8 model input/output when applying PTQ.",
+    )
+    export_parser.add_argument(
+        "--device", type=str, default=argparse.SUPPRESS, help="Device for model export"
     )
     args = parser.parse_args()
     return args
@@ -292,7 +348,17 @@ def run(args):
 
     elif args.command == "export":
         model.export(
-            args.format, batch=args.batch, dynamic=args.dynamic, imgsz=args.imgsz
+            args.format,
+            batch=args.batch,
+            dynamic=args.dynamic,
+            imgsz=args.imgsz,
+            quantize=args.quantize,
+            data=args.data,
+            fraction=args.fraction,
+            separate_outputs=args.separate_outputs,
+            export_hw_optimized=args.export_hw_optimized,
+            uint8_io_dtype=args.uint8_io_dtype,
+            device=args.device,
         )
     elif args.command == "track":
         model.track(args.source, tracker="bytetrack.yaml")

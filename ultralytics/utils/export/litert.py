@@ -3,12 +3,87 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
+import tempfile
 import zipfile
 from pathlib import Path
 
 import torch
 
 from ultralytics.utils import LOGGER
+
+
+def _embed_metadata(file: Path, metadata: dict | None) -> None:
+    """Append Ultralytics metadata to a LiteRT model file."""
+    with zipfile.ZipFile(file, "a", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("metadata.json", json.dumps(metadata or {}))
+
+
+def _reorder_separated_outputs(file: Path) -> None:
+    """Restore onnx2tf outputs to three box tensors followed by three class tensors."""
+    import flatbuffers
+    from tensorflow.lite.python import schema_py_generated as schema
+
+    model = schema.ModelT.InitFromObj(schema.Model.GetRootAsModel(file.read_bytes(), 0))
+    subgraph = model.subgraphs[0]
+
+    def output_index(tensor_index: int) -> int:
+        name = subgraph.tensors[tensor_index].name
+        name = name.decode() if isinstance(name, bytes) else name
+        match = re.search(r":(\d+)$", name)
+        return int(match.group(1)) if match else -1
+
+    output_indices = [output_index(tensor_index) for tensor_index in subgraph.outputs]
+    if set(output_indices) != set(range(6)):
+        raise RuntimeError(f"Cannot restore separated output order from TFLite tensor names: {output_indices}.")
+    subgraph.outputs = [tensor for _, tensor in sorted(zip(output_indices, subgraph.outputs))]
+    builder = flatbuffers.Builder(0)
+    packed_model = model.Pack(builder)
+    builder.Finish(packed_model, file_identifier=b"TFL3")
+    file.write_bytes(builder.Output())
+
+
+def onnx2litert_uint8(
+    onnx_file: str | Path,
+    file: str | Path,
+    images,
+    metadata: dict | None,
+    prefix: str,
+) -> Path:
+    """Export an ONNX model to a static-PTQ LiteRT model with UINT8 boundary tensors using onnx2tf."""
+    import numpy as np
+
+    from ultralytics.utils.export.tensorflow import onnx2saved_model
+
+    file = Path(file)
+    output_file = file.with_name(f"{file.stem}_uint8.tflite")
+    with tempfile.TemporaryDirectory(prefix=f"{file.stem}_uint8_", dir=file.parent) as temp_dir:
+        output_dir = Path(temp_dir) / "saved_model"
+        onnx2saved_model(
+            str(onnx_file),
+            output_dir,
+            quantize=8,
+            images=images,
+            uint8_io_dtype=True,
+            prefix=prefix,
+        )
+        from ai_edge_litert.interpreter import Interpreter
+
+        uint8_models = []
+        for candidate in output_dir.rglob("*.tflite"):
+            interpreter = Interpreter(model_path=str(candidate))
+            interpreter.allocate_tensors()
+            details = interpreter.get_input_details() + interpreter.get_output_details()
+            if details and all(item["dtype"] == np.uint8 for item in details):
+                uint8_models.append(candidate)
+        if len(uint8_models) != 1:
+            raise RuntimeError(f"Expected one UINT8 LiteRT model, but found {len(uint8_models)} in '{output_dir}'.")
+        shutil.copy2(uint8_models[0], output_file)
+    if (metadata or {}).get("args", {}).get("separate_outputs", False):
+        _reorder_separated_outputs(output_file)
+    _embed_metadata(output_file, metadata)
+    return output_file
 
 
 class _NormalizeCoords(torch.nn.Module):
@@ -144,6 +219,5 @@ def torch2litert(
 
     # Embed metadata as a JSON entry appended to the .tflite (zip-tolerant flatbuffer), so the model is a single
     # self-contained file that LiteRTBackend reads back at load time.
-    with zipfile.ZipFile(tflite_file, "a", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("metadata.json", json.dumps(metadata or {}))
+    _embed_metadata(tflite_file, metadata)
     return tflite_file
