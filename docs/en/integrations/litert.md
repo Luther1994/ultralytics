@@ -187,20 +187,71 @@ All [Ultralytics YOLO models](../models/index.md) support export out of the box.
 
 ### Export Arguments
 
-| Argument   | Type             | Default        | Description                                                                                                                                                                                                                                                                                                                                                                                                        |
-| ---------- | ---------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `format`   | `str`            | `'litert'`     | Target format for the exported model, defining compatibility with various deployment environments.                                                                                                                                                                                                                                                                                                                 |
-| `imgsz`    | `int` or `tuple` | `640`          | Desired image size for the model input. Can be an integer for square images or a tuple `(height, width)` for specific dimensions.                                                                                                                                                                                                                                                                                  |
-| `quantize` | `int` or `str`   | `None`         | Quantization precision: `8` (static INT8, int8 weights + int8 activations; needs calibration `data`/`fraction`), `'w8a16'` (static, int8 weights + int16 activations; needs calibration `data`/`fraction`), `'w8a32'` (dynamic INT8, int8 weights + FP32 activations; no calibration needed), or `32`/unset (FP32). FP16 is not exported separately (see note below). Replaces the deprecated `half`/`int8` flags. |
-| `batch`    | `int`            | `1`            | Specifies export model batch inference size or the max number of images the exported model will process concurrently in `predict` mode.                                                                                                                                                                                                                                                                            |
-| `data`     | `str`            | `'coco8.yaml'` | Dataset YAML used for INT8 calibration. If omitted with `quantize=8`, Ultralytics selects the default calibration dataset for the model task.                                                                                                                                                                                                                                                                      |
-| `device`   | `str`            | `None`         | Specifies the device for exporting. LiteRT export runs on CPU (`device=cpu`).                                                                                                                                                                                                                                                                                                                                      |
+| Argument              | Type             | Default        | Description                                                                                                                                                                                                                                                                                                                                                                                                        |
+| --------------------- | ---------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `format`              | `str`            | `'litert'`     | Target format for the exported model, defining compatibility with various deployment environments.                                                                                                                                                                                                                                                                                                                 |
+| `imgsz`               | `int` or `tuple` | `640`          | Desired image size for the model input. Can be an integer for square images or a tuple `(height, width)` for specific dimensions.                                                                                                                                                                                                                                                                                  |
+| `quantize`            | `int` or `str`   | `None`         | Quantization precision: `8` (static INT8, int8 weights + int8 activations; needs calibration `data`/`fraction`), `'w8a16'` (static, int8 weights + int16 activations; needs calibration `data`/`fraction`), `'w8a32'` (dynamic INT8, int8 weights + FP32 activations; no calibration needed), or `32`/unset (FP32). FP16 is not exported separately (see note below). Replaces the deprecated `half`/`int8` flags. |
+| `batch`               | `int`            | `1`            | Specifies export model batch inference size or the max number of images the exported model will process concurrently in `predict` mode.                                                                                                                                                                                                                                                                            |
+| `data`                | `str`            | `'coco8.yaml'` | Dataset YAML used for INT8 calibration. If omitted with `quantize=8`, Ultralytics selects the default calibration dataset for the model task.                                                                                                                                                                                                                                                                      |
+| `device`              | `str`            | `None`         | Specifies the device for exporting. LiteRT export runs on CPU (`device=cpu`).                                                                                                                                                                                                                                                                                                                                      |
+| `separate_outputs`    | `bool`           | `False`        | Detection models with a three-level Detect head only. Exports three box-regression tensors followed by three class-logit tensors for MCU-side decoding. Static INT8 export uses INT8 model I/O. Incompatible with `nms=True`.                                                                                                                                                                                      |
+| `export_hw_optimized` | `bool`           | `False`        | Replaces C2f channel splits with numerically equivalent parallel convolutions for MCU NPU compilers.                                                                                                                                                                                                                                                                                                               |
 
 !!! note "FP16 precision"
 
     Unlike the legacy `tflite` export, LiteRT does not require a separate FP16 export. An FP32 `.tflite` model runs in **half precision at runtime** when using a GPU delegate (WebGPU, OpenCL, Metal) — this is the official LiteRT approach to FP16 inference.
 
 For more details about the export process, visit the [Ultralytics documentation page on exporting](../modes/export.md).
+
+### Nuvoton M55M1 and MCU-friendly output
+
+Detection models for the Nuvoton M55M1 can keep DFL box decoding, sigmoid, concatenation, and NMS off the accelerator
+graph. The resulting LiteRT model has one INT8 NCHW input and six INT8 outputs ordered as three box-regression tensors
+followed by three class-logit tensors. `export_hw_optimized=True` also removes the C2f channel-split operators that are
+unfriendly to MCU NPU compilers.
+
+```python
+from ultralytics import YOLO
+
+model = YOLO("yolov8n.pt")
+model.export(
+    format="litert",
+    imgsz=192,
+    quantize=8,
+    data="coco128.yaml",
+    separate_outputs=True,
+    export_hw_optimized=True,
+)
+```
+
+`separate_outputs=True` supports detection models with a three-level Detect head only, cannot be combined with
+`nms=True`, and disables an end-to-end head when present. Use a representative calibration dataset covering the actual
+camera and lighting conditions. The generated `.tflite` can then be compiled with the Nuvoton-provided Arm Vela
+configuration for the target Ethos-U55.
+
+For PC verification, dequantize each interpreter output using its scale and zero point, then reconstruct the standard
+YOLO tensor and run NMS:
+
+```python
+import torch
+from ai_edge_litert.interpreter import Interpreter
+
+from ultralytics.utils.nms import non_max_suppression
+from ultralytics.utils.postprocess_utils import decode_bbox
+
+interpreter = Interpreter(model_path="yolov8n_int8.tflite")
+interpreter.allocate_tensors()
+# Set the quantized NCHW input tensor and call interpreter.invoke() here.
+details = interpreter.get_output_details()
+outputs = [interpreter.get_tensor(item["index"]) for item in details]
+outputs = [
+    torch.from_numpy((output.astype("float32") - item["quantization"][1]) * item["quantization"][0])
+    for output, item in zip(outputs, details)
+]
+prediction = decode_bbox(outputs, (1, 3, 192, 192), num_classes=80)
+detections = non_max_suppression(prediction, conf_thres=0.25, iou_thres=0.45, nc=80)
+```
 
 ## Deploying Exported YOLO LiteRT Models
 

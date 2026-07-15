@@ -143,6 +143,17 @@ def test_quantize_canonicalization():
         get_cfg(overrides={"quantize": "a8w8"})
 
 
+def test_litert_mcu_export_arguments():
+    """Check LiteRT accepts the M55M1 graph-shaping arguments and validates them as booleans."""
+    litert_args = dict(zip(export_formats()["Argument"], export_formats()["Arguments"]))["litert"]
+    assert {"separate_outputs", "export_hw_optimized"} <= set(litert_args)
+    cfg = get_cfg(overrides={"separate_outputs": True, "export_hw_optimized": True})
+    assert cfg.separate_outputs and cfg.export_hw_optimized
+    for arg in ("separate_outputs", "export_hw_optimized"):
+        with pytest.raises(TypeError, match=arg):
+            get_cfg(overrides={arg: "true"})
+
+
 def test_quantize_deprecation():
     """Legacy half/int8 forward to the unified quantize arg in all modes; int8 wins on conflict."""
     assert _handle_deprecation({"int8": True})["quantize"] == 8
@@ -584,6 +595,29 @@ def test_export_litert_matrix(task, quantize):
     )
     YOLO(file)(SOURCE, imgsz=32)  # exported model inference (also exercises the embedded metadata)
     file.unlink()  # cleanup
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not LINUX or ARM64, reason="M55M1 LiteRT export is supported on Linux x86")
+@pytest.mark.skipif(not checks.IS_PYTHON_MINIMUM_3_10, reason="litert-torch requires Python>=3.10")
+def test_export_litert_m55m1(isolated_model):
+    """Test M55M1 export uses six INT8 outputs and removes C2f split operators."""
+    import numpy as np
+    from ai_edge_litert.interpreter import Interpreter
+
+    file = Path(
+        YOLO(isolated_model).export(
+            format="litert", imgsz=32, quantize=8, separate_outputs=True, export_hw_optimized=True
+        )
+    )
+    interpreter = Interpreter(model_path=str(file))
+    interpreter.allocate_tensors()
+    outputs = interpreter.get_output_details()
+    assert interpreter.get_input_details()[0]["dtype"] == np.int8
+    assert len(outputs) == 6
+    assert all(output["dtype"] == np.int8 for output in outputs)
+    assert not any("SPLIT" in op["op_name"] for op in interpreter._get_ops_details())
+    file.unlink()
 
 
 @pytest.mark.slow

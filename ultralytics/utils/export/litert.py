@@ -101,7 +101,8 @@ def torch2litert(
     # End-to-end models output post-NMS pixel coordinates in FP32 (no scale collapse), so they are left as-is.
     meta = metadata or {}
     task = meta.get("task")
-    if task in {"detect", "segment", "pose", "obb"} and not meta.get("end2end", False):
+    separate_outputs = meta.get("args", {}).get("separate_outputs", False)
+    if task in {"detect", "segment", "pose", "obb"} and not meta.get("end2end", False) and not separate_outputs:
         model = _NormalizeCoords(
             model, int(im.shape[2]), int(im.shape[3]), task, len(meta.get("names", {})), meta.get("kpt_shape")
         )
@@ -127,13 +128,13 @@ def torch2litert(
                     imgs = imgs.repeat(-(-im.shape[0] // imgs.shape[0]), 1, 1, 1)[: im.shape[0]]
                 calib_samples.append({"args_0": imgs.numpy()})
             qt.load_quantization_recipe(recipe.static_wi8_ai8() if static_int8 else recipe.static_wi8_ai16())
-            # Keep FP32 graph input/output (weights/activations stay int8/int16 internally): matches the historical
-            # onnx2tf "fp32 in/out" contract that downstream consumers (LiteRT GPU delegate, on-device runtimes) expect,
-            # and avoids forcing every consumer to (de)quantize at the boundary. Must run after load_quantization_recipe.
-            for op in (qtyping.TFLOperationName.INPUT, qtyping.TFLOperationName.OUTPUT):
-                qt.update_quantization_recipe(
-                    regex=".*", operation_name=op, algorithm_key=recipe.AlgorithmName.NO_QUANTIZE
-                )
+            # Keep FP32 graph I/O for standard exports. MCU separated-output exports retain the recipe's INT8 I/O,
+            # which is required by Nuvoton M55M1/Vela consumers and avoids boundary quantize/dequantize operators.
+            if not (static_int8 and separate_outputs):
+                for op in (qtyping.TFLOperationName.INPUT, qtyping.TFLOperationName.OUTPUT):
+                    qt.update_quantization_recipe(
+                        regex=".*", operation_name=op, algorithm_key=recipe.AlgorithmName.NO_QUANTIZE
+                    )
             result = qt.calibrate({"serving_default": calib_samples})
             qt.quantize(calibration_result=result).export_model(str(tflite_file), overwrite=True)
         else:  # dynamic / weight-only INT8: int8 weights, FP32 activations, no calibration needed

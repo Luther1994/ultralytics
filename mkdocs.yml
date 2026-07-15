@@ -903,6 +903,7 @@ nav:
           - ops: reference/utils/ops.md
           - patches: reference/utils/patches.md
           - plotting: reference/utils/plotting.md
+          - postprocess_utils: reference/utils/postprocess_utils.md
           - tal: reference/utils/tal.md
           - torch_utils: reference/utils/torch_utils.md
           - tqdm: reference/utils/tqdm.md

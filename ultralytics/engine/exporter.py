@@ -210,7 +210,15 @@ def export_formats():
         ],
         ["DEEPX", "deepx", "_deepx_model", False, False, ["data", "quantize", "optimize"], "isolated-deepx"],
         ["Qualcomm QNN", "qnn", "_qnn.onnx", False, False, ["batch", "name", "quantize", "fraction", "data"], "base"],
-        ["LiteRT", "litert", ".tflite", True, False, ["batch", "quantize", "data", "fraction"], "litert"],
+        [
+            "LiteRT",
+            "litert",
+            ".tflite",
+            True,
+            False,
+            ["batch", "quantize", "data", "fraction", "separate_outputs", "export_hw_optimized"],
+            "litert",
+        ],
     ]
     return dict(zip(["Format", "Argument", "Suffix", "CPU", "GPU", "Arguments", "Env"], zip(*x)))
 
@@ -569,6 +577,17 @@ class Exporter:
                 raise ValueError(
                     "IMX export only supported for detection, pose estimation, classification, and segmentation models."
                 )
+        if self.args.separate_outputs:
+            head = model.model[-1]
+            if model.task != "detect" or not isinstance(head, Detect) or head.nl != 3:
+                raise ValueError("'separate_outputs=True' requires a detection model with a three-level Detect head.")
+            if self.args.nms:
+                raise ValueError(
+                    "'separate_outputs=True' exports raw head tensors and is incompatible with 'nms=True'."
+                )
+            if getattr(model, "end2end", False):
+                model.end2end = False
+                LOGGER.warning("Separate-output export requires the one-to-many Detect head, disabling end2end mode.")
         if not hasattr(model, "names"):
             model.names = default_class_names()
         model.names = check_class_names(model.names)
@@ -740,6 +759,8 @@ class Exporter:
                 m.dynamic = self.args.dynamic
                 m.export = True
                 m.format = self.args.format
+                if isinstance(m, Detect):
+                    m.separate_outputs = self.args.separate_outputs
                 # Clamp max_det to available queries/anchors (required for TensorRT compatibility)
                 available = (
                     m.num_queries
@@ -752,9 +773,12 @@ class Exporter:
                 m.shape = None  # reset cached shape for new export input size
                 if hasattr(model, "pe") and hasattr(m, "fuse") and not hasattr(m, "lrpc"):  # for YOLOE models
                     m.fuse(model.pe.to(self.device))
-            elif isinstance(m, C2f) and not is_tf_format:
-                # EdgeTPU does not support FlexSplitV while split provides cleaner ONNX graph
-                m.forward = m.forward_split
+            elif isinstance(m, C2f):
+                if self.args.export_hw_optimized:
+                    m.forward = m.forward_hw_optimized
+                elif not is_tf_format:
+                    # EdgeTPU does not support FlexSplitV while split provides cleaner ONNX graph
+                    m.forward = m.forward_split
 
         if model.task == "semantic" and fmt in {"qnn", "coreml"}:
             # NPU-targeted semantic exports ship a compact uint8 class map instead of float logits: emitting logits

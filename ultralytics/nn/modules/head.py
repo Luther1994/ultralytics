@@ -51,6 +51,7 @@ class Detect(nn.Module):
         strides (torch.Tensor): Feature map strides.
         legacy (bool): Backward compatibility for v3/v5/v8/v9/v11 models.
         xyxy (bool): Output format, xyxy or xywh.
+        separate_outputs (bool): Export raw box and class tensors separately for MCU postprocessing.
         nc (int): Number of classes.
         nl (int): Number of detection layers.
         reg_max (int): DFL channels.
@@ -85,6 +86,7 @@ class Detect(nn.Module):
     strides = torch.empty(0)  # init
     legacy = False  # backward compatibility for v3/v5/v8/v9 models
     xyxy = False  # xyxy or xywh output
+    separate_outputs = False  # export three box and three class tensors without decoding or concatenation
 
     def __init__(self, nc: int = 80, reg_max=16, end2end=False, ch: tuple = ()):
         """Initialize the YOLO detection layer with specified number of classes and channels.
@@ -158,6 +160,10 @@ class Detect(nn.Module):
         self, x: list[torch.Tensor]
     ) -> dict[str, torch.Tensor] | torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Concatenates and returns predicted bounding boxes and class probabilities."""
+        if self.export and self.separate_outputs:
+            boxes = [self.one2many["box_head"][i](x[i]).flatten(2).transpose(1, 2) for i in range(self.nl)]
+            scores = [self.one2many["cls_head"][i](x[i]).flatten(2).transpose(1, 2) for i in range(self.nl)]
+            return boxes + scores
         preds = self.forward_head(x, **self.one2many)
         if self.end2end:
             x_detach = [xi.detach() for xi in x]

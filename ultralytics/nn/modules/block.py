@@ -318,6 +318,40 @@ class C2f(nn.Module):
         y.extend(m(y[-1]) for m in self.m)
         return self.cv2(torch.cat(y, 1))
 
+    def forward_hw_optimized(self, x: torch.Tensor) -> torch.Tensor:
+        """Run fused C2f with two parallel convolutions instead of a channel split for MCU NPUs."""
+        if not hasattr(self, "cv1_1"):
+            if hasattr(self.cv1, "bn"):
+                raise RuntimeError("C2f.forward_hw_optimized() requires a fused model")
+            conv = self.cv1.conv
+            kwargs = {
+                "kernel_size": conv.kernel_size,
+                "stride": conv.stride,
+                "padding": conv.padding,
+                "dilation": conv.dilation,
+                "groups": conv.groups,
+                "bias": True,
+                "padding_mode": conv.padding_mode,
+            }
+            self.cv1_1 = (
+                nn.Conv2d(conv.in_channels, self.c, **kwargs)
+                .to(device=conv.weight.device, dtype=conv.weight.dtype)
+                .requires_grad_(False)
+            )
+            self.cv1_2 = (
+                nn.Conv2d(conv.in_channels, self.c, **kwargs)
+                .to(device=conv.weight.device, dtype=conv.weight.dtype)
+                .requires_grad_(False)
+            )
+            with torch.no_grad():
+                self.cv1_1.weight.copy_(conv.weight[: self.c])
+                self.cv1_2.weight.copy_(conv.weight[self.c :])
+                self.cv1_1.bias.copy_(conv.bias[: self.c])
+                self.cv1_2.bias.copy_(conv.bias[self.c :])
+        y = [self.cv1.act(self.cv1_1(x)), self.cv1.act(self.cv1_2(x))]
+        y.extend(m(y[-1]) for m in self.m)
+        return self.cv2(torch.cat(y, 1))
+
 
 class C3(nn.Module):
     """CSP Bottleneck with 3 convolutions."""

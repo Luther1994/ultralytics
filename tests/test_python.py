@@ -1172,6 +1172,46 @@ def test_nn_modules_block():
     BottleneckCSP(c1, c2)(x)
 
 
+def test_mcu_optimized_c2f_matches_fused_forward():
+    """Check the split-free C2f export path is numerically equivalent to its fused forward path."""
+    from ultralytics.nn.modules.block import C2f
+    from ultralytics.utils.torch_utils import fuse_conv_and_bn
+
+    block = C2f(8, 16, n=2).eval()
+    x = torch.randn(1, 8, 12, 12)
+    block.cv1.conv = fuse_conv_and_bn(block.cv1.conv, block.cv1.bn)
+    delattr(block.cv1, "bn")
+    block.cv1.forward = block.cv1.forward_fuse
+    expected = block(x)
+    actual = block.forward_hw_optimized(x)
+    assert torch.allclose(actual, expected, atol=1e-6)
+    assert torch.allclose(block.forward_hw_optimized(x), expected, atol=1e-6)
+
+
+def test_separate_detect_outputs_decode_to_standard_predictions():
+    """Check six raw Detect outputs reconstruct the standard decoded inference tensor on a host PC."""
+    from ultralytics.nn.modules.head import Detect
+    from ultralytics.utils.postprocess_utils import decode_bbox
+
+    head = Detect(nc=3, ch=(8, 16, 32)).eval()
+    head.stride = torch.tensor([8.0, 16.0, 32.0])
+    features = [torch.randn(1, channels, size, size) for channels, size in ((8, 8), (16, 4), (32, 2))]
+    expected = head([x.clone() for x in features])[0]
+    head.export = head.separate_outputs = True
+    outputs = head([x.clone() for x in features])
+    actual = decode_bbox(outputs, (1, 3, 64, 64), num_classes=3)
+    assert len(outputs) == 6
+    assert [tuple(x.shape) for x in outputs] == [
+        (1, 64, 64),
+        (1, 16, 64),
+        (1, 4, 64),
+        (1, 64, 3),
+        (1, 16, 3),
+        (1, 4, 3),
+    ]
+    assert torch.allclose(actual, expected, atol=1e-5)
+
+
 @pytest.mark.skipif(not ONLINE, reason="environment is offline")
 def test_hub():
     """Test Ultralytics HUB functionalities."""
