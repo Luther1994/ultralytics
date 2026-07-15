@@ -20,11 +20,11 @@ keywords: Ultralytics, LiteRT, model export, PyTorch to LiteRT, TFLite, edge dep
 
 <br><br><hr><br>
 
-## ::: ultralytics.utils.export.litert._reorder_separated_outputs
+## ::: ultralytics.utils.export.litert._finalize_mcu_model
 
 <br><br><hr><br>
 
-## ::: ultralytics.utils.export.litert.onnx2litert_uint8
+## ::: ultralytics.utils.export.litert.onnx2litert_quantized
 
 <br><br><hr><br>
 

@@ -195,9 +195,9 @@ All [Ultralytics YOLO models](../models/index.md) support export out of the box.
 | `batch`               | `int`            | `1`            | Specifies export model batch inference size or the max number of images the exported model will process concurrently in `predict` mode.                                                                                                                                                                                                                                                                            |
 | `data`                | `str`            | `'coco8.yaml'` | Dataset YAML used for INT8 calibration. If omitted with `quantize=8`, Ultralytics selects the default calibration dataset for the model task.                                                                                                                                                                                                                                                                      |
 | `device`              | `str`            | `None`         | Specifies the device for exporting. LiteRT export runs on CPU (`device=cpu`).                                                                                                                                                                                                                                                                                                                                      |
-| `separate_outputs`    | `bool`           | `False`        | Detection models with a three-level Detect head only. Exports three box-regression tensors followed by three class-logit tensors for MCU-side decoding. Static INT8 export uses INT8 model I/O. Incompatible with `nms=True`.                                                                                                                                                                                      |
+| `separate_outputs`    | `bool`           | `False`        | Detection models with a three-level Detect head only. Exports three box-regression tensors followed by three class-logit tensors for MCU-side decoding. Static PTQ uses a native-NHWC input named `images` and quantized model I/O. Incompatible with `nms=True`.                                                                                                                                                  |
 | `export_hw_optimized` | `bool`           | `False`        | Replaces C2f channel splits with numerically equivalent parallel convolutions for MCU NPU compilers.                                                                                                                                                                                                                                                                                                               |
-| `uint8_io_dtype`      | `bool`           | `False`        | LiteRT static PTQ only. Uses UINT8 NHWC input and UINT8 outputs through the onnx2tf compatibility path. Requires `quantize=8`; leave disabled for the current Nuvoton M55M1 demo.                                                                                                                                                                                                                                  |
+| `uint8_io_dtype`      | `bool`           | `False`        | LiteRT static PTQ only. Changes the native-NHWC `images` input and all outputs from INT8 to UINT8. Requires `quantize=8`; leave disabled when the consuming runtime expects INT8.                                                                                                                                                                                                                                  |
 
 !!! note "FP16 precision"
 
@@ -208,9 +208,10 @@ For more details about the export process, visit the [Ultralytics documentation 
 ### Nuvoton M55M1 and MCU-friendly output
 
 Detection models for the Nuvoton M55M1 can keep DFL box decoding, sigmoid, concatenation, and NMS off the accelerator
-graph. The resulting LiteRT model has one INT8 NCHW input and six INT8 outputs ordered as three box-regression tensors
-followed by three class-logit tensors. `export_hw_optimized=True` also removes the C2f channel-split operators that are
-unfriendly to MCU NPU compilers.
+graph. The resulting LiteRT model has one INT8 NHWC input named `images` and six INT8 outputs ordered as three
+box-regression tensors followed by three class-logit tensors. The input feeds the padding/convolution path directly,
+without an input-layout Transpose operator. `export_hw_optimized=True` also removes the C2f channel-split operators that
+are unfriendly to MCU NPU compilers.
 
 ```python
 from ultralytics import YOLO
@@ -246,10 +247,9 @@ python run.py --weights=runs/detect/train/weights/best.pt --device=cpu \
     export --format=litert --imgsz=192 --quantize --uint8_io_dtype --data=coco128.yaml
 ```
 
-The current Nuvoton M55M1 demo expects INT8 input/output tensors, so its compatible setting is the default
-`uint8_io_dtype=False`. This default path uses an INT8 NCHW input. UINT8 export uses the onnx2tf compatibility path,
-adds TensorFlow export dependencies, and changes the model input to UINT8 NHWC. Both separated-output paths keep the
-six outputs ordered as three box tensors followed by three class tensors.
+The default `uint8_io_dtype=False` path uses INT8 I/O. Adding `--uint8_io_dtype` changes only the boundary dtype to
+UINT8. Both M55M1 static-PTQ paths use onnx2tf, expose the input as `images` with NHWC shape `(1, H, W, 3)`, reject an
+input-layout Transpose operator, and keep the six outputs ordered as three box tensors followed by three class tensors.
 
 For PC verification, dequantize each interpreter output using its scale and zero point, then reconstruct the standard
 YOLO tensor and run NMS:
@@ -263,7 +263,7 @@ from ultralytics.utils.postprocess_utils import decode_bbox
 
 interpreter = Interpreter(model_path="yolov8n_int8.tflite")
 interpreter.allocate_tensors()
-# Set the quantized NCHW input tensor and call interpreter.invoke() here.
+# Set the quantized NHWC `images` input tensor and call interpreter.invoke() here.
 details = interpreter.get_output_details()
 outputs = [interpreter.get_tensor(item["index"]) for item in details]
 outputs = [

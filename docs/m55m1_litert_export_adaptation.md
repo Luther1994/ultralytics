@@ -17,6 +17,7 @@ LiteRT/TFLite 模型，我们相对 `official-latest` 分支进行了哪些修�
 | 官方基线合并到 `deve`     | `2dac20b398d4e0ee9d0132914a9ab923fc929b8c` | `Merge branch 'official-latest' into deve`           |
 | M55M1 图结构适配          | `22541bfbebf73ec796f48ff31ce8b01e11d7319f` | 六输出 Detect、无 Split C2f、PC 后处理及测试         |
 | M55M1 PTQ 与 I/O 类型适配 | `9d20bc1c44fd28d9018854297daf4efd351a8914` | `--quantize`、INT8/UINT8 I/O、输出重排及真实导出验证 |
+| M55M1 原生 NHWC 输入修复  | `cee59a251def3ac5ec4af4a9dfa34525b757b335` | 输入名 `images`，移除输入 Transpose，统一 NHWC ABI   |
 
 集成顺序如下：
 
@@ -26,6 +27,7 @@ official-latest @ 344ce8666
           └── merge 到 deve @ 2dac20b39
                          └── M55M1 图结构适配 @ 22541bfbe
                                      └── M55M1 PTQ/I/O 适配 @ 9d20bc1c4
+                                                 └── 原生 NHWC 输入 @ cee59a251
 ```
 
 所有功能提交都直接位于 `deve` 的线性后继上，没有修改或回写 `official-latest`。
@@ -36,6 +38,7 @@ official-latest @ 344ce8666
 git merge-base --is-ancestor official-latest deve
 git show --stat 22541bfbe
 git show --stat 9d20bc1c4
+git show --stat cee59a251
 ```
 
 第一条命令返回状态码 0 表示当前 `official-latest` 是 `deve` 的祖先。
@@ -50,6 +53,7 @@ git show --stat 9d20bc1c4
 3. M55M1 部署需要静态 PTQ，并能按运行时要求选择 INT8 或 UINT8 模型边界张量。
 4. onnx2tf 可能重排多输出 TFLite 的输出索引，需要恢复固定 ABI。
 5. PC 端需要能够把六个量化输出恢复成 Ultralytics 标准检测预测，用于精度和后处理验证。
+6. M55M1 输入必须原生采用 NHWC、命名为 `images`，不能在模型入口插入 NCHW→NHWC Transpose。
 
 适配遵守以下边界：
 
@@ -150,7 +154,7 @@ anchor/stride 解码、Sigmoid 和 NMS。
 
 ### 5.3 ONNX 多输出名称
 
-UINT8 兼容路径需要先导出 ONNX。启用六输出时，Exporter 将 ONNX 输出名固定为：
+M55M1 静态 PTQ 路径需要先导出 ONNX。启用六输出时，Exporter 将 ONNX 输出名固定为：
 
 ```text
 output0, output1, output2, output3, output4, output5
@@ -223,20 +227,22 @@ python run.py --weights=runs/detect/train/weights/best.pt \
 ```text
 PyTorch fused model
     → six-output Detect + split-free C2f
-    → litert_torch.convert()
-    → FP32 LiteRT flatbuffer
-    → ai-edge-quantizer static_wi8_ai8 calibration
+    → six-output ONNX
+    → onnx2tf static per-tensor PTQ
+    → 固定 input name = images
+    → 校验原生 NHWC 且输入路径无 Transpose
     → INT8 weights + INT8 activations + INT8 model I/O
     → <weights_stem>_int8.tflite
 ```
 
-普通 Ultralytics LiteRT 静态量化仍保留 FP32 图边界；只有 `quantize=8` 且 `separate_outputs=True` 的 MCU
-路径保留量化 recipe 的 INT8 输入/输出，避免边界增加 Quantize/Dequantize 算子。
+普通 `separate_outputs=False` 的 Ultralytics LiteRT 静态量化仍使用 `litert_torch` 并保留 FP32 图边界；
+`quantize=8` 且 `separate_outputs=True` 的 M55M1 路径改用 onnx2tf，使输入布局直接成为 NHWC，而不是导出
+NCHW 输入后在图内增加 Transpose。
 
 当前 M55M1 默认模型接口为：
 
 ```text
-input:  INT8, NCHW, (1, 3, H, W)
+input:  INT8, NHWC, (1, H, W, 3), name = images
 output: INT8, 六输出，顺序为 3 × box + 3 × class
 ```
 
@@ -257,6 +263,8 @@ PyTorch fused model
     → six-output ONNX
     → onnx2tf static per-tensor PTQ
     → UINT8 input + UINT8 outputs
+    → 固定 input name = images
+    → 校验原生 NHWC 且输入路径无 Transpose
     → 校验所有边界张量 dtype
     → 恢复六输出顺序
     → 嵌入 metadata.json
@@ -267,29 +275,33 @@ PyTorch fused model
 
 - [ultralytics/utils/export/tensorflow.py](../ultralytics/utils/export/tensorflow.py)：增加 `uint8_io_dtype`，根据
   onnx2tf 版本选择旧的 `input_output_quant_dtype` 或新的 `input_quant_dtype`/`output_quant_dtype` 参数。
-- [ultralytics/utils/export/litert.py](../ultralytics/utils/export/litert.py)：增加 `onnx2litert_uint8()`，筛选唯一一个
-  输入和全部输出均为 `numpy.uint8` 的 TFLite 文件。
+- [ultralytics/utils/export/litert.py](../ultralytics/utils/export/litert.py)：增加 `onnx2litert_quantized()`，根据参数
+  筛选唯一一个输入和全部输出均为 `numpy.int8` 或 `numpy.uint8` 的 TFLite 文件。
 
 UINT8 模型接口为：
 
 ```text
-input:  UINT8, NHWC, (1, H, W, 3)
+input:  UINT8, NHWC, (1, H, W, 3), name = images
 output: UINT8, 六输出，顺序为 3 × box + 3 × class
 ```
 
-当前新唐演示工程默认使用 INT8/NCHW；只有目标运行时明确要求 UINT8 边界时才应增加
-`--uint8_io_dtype`。
+INT8 与 UINT8 模型具有相同的 `images`/NHWC 输入 ABI；只有目标运行时明确要求 UINT8 边界时才应增加
+`--uint8_io_dtype`。默认 INT8 模型的输入路径以 `PAD → CONV_2D` 开始；UINT8 模型允许先执行边界
+`QUANTIZE`，但两者都不包含输入布局 Transpose。
 
-### 7.4 UINT8 六输出重排
+### 7.4 M55M1 输入 ABI 和六输出重排
 
 onnx2tf 生成的 TFLite 可能按内部张量遍历顺序暴露输出，而不是 ONNX 声明顺序。为保证 MCU 侧 ABI 固定，
-`_reorder_separated_outputs()` 会：
+`_finalize_mcu_model()` 会：
 
 1. 使用 TensorFlow Lite FlatBuffer schema 读取模型。
-2. 从 `PartitionedCall:0` 到 `PartitionedCall:5` 提取原始输出索引。
-3. 把 subgraph outputs 重排为 `0..5`。
-4. 重新打包 TFLite flatbuffer。
-5. 在重排完成后嵌入 Ultralytics `metadata.json`。
+2. 把 subgraph input tensor 和 SignatureDef input 同时命名为 `images`。
+3. 从输入张量沿允许的 Quantize/Dequantize/Cast 边界算子追踪，拒绝输入路径上的 Transpose。
+4. 校验输入为 NHWC，并检查最后一维等于模型通道数。
+5. 从 `PartitionedCall:0` 到 `PartitionedCall:5` 提取原始输出索引。
+6. 把 subgraph outputs 重排为 `0..5`。
+7. 校验输入、输出全部使用请求的 INT8 或 UINT8 dtype。
+8. 重新打包 TFLite flatbuffer 并嵌入 Ultralytics `metadata.json`。
 
 如果不能得到完整的 `0..5` 集合，导出会失败，不会输出一个顺序不确定的模型。
 
@@ -362,11 +374,11 @@ NMS 仍在调用方执行，未被固化到 M55M1 TFLite 图中。
 | `ultralytics/engine/exporter.py`               | LiteRT 参数白名单、约束校验、Head 参数写入、C2f forward 替换、六输出 ONNX 名称、两条 PTQ 路径 |
 | `ultralytics/nn/modules/head.py`               | Detect 六输出导出分支                                                                         |
 | `ultralytics/nn/modules/block.py`              | C2f `forward_hw_optimized()`                                                                  |
-| `ultralytics/utils/export/litert.py`           | INT8 MCU 边界策略、UINT8 转换、输出重排、元数据嵌入                                           |
-| `ultralytics/utils/export/tensorflow.py`       | onnx2tf INT8/UINT8 I/O 类型选择和版本兼容                                                     |
+| `ultralytics/utils/export/litert.py`           | INT8/UINT8 转换、原生 NHWC 输入 ABI、输入命名、输出重排、元数据嵌入                           |
+| `ultralytics/utils/export/tensorflow.py`       | onnx2tf INT8/UINT8 I/O 类型选择、I/O 名称保留、per-tensor PTQ 和版本兼容                      |
 | `ultralytics/utils/postprocess_utils.py`       | PC 端六输出解码                                                                               |
 | `run.py`                                       | M55M1 默认导出参数、PTQ CLI、校准参数和 LiteRT CPU 选择                                       |
-| `tests/test_exports.py`                        | 参数注册、UINT8 wrapper、M55M1 TFLite 图验证                                                  |
+| `tests/test_exports.py`                        | 参数注册、INT8/UINT8 wrapper、NHWC/`images`/无输入 Transpose 和 M55M1 TFLite 图验证           |
 | `tests/test_python.py`                         | C2f 数值等价、六输出解码、run.py 参数映射测试                                                 |
 | `docs/en/integrations/litert.md`               | LiteRT 参数、M55M1 用法和 PC 解码示例                                                         |
 | `docs/macros/export-args.md`                   | 公共导出参数说明                                                                              |
@@ -381,7 +393,7 @@ NMS 仍在调用方执行，未被固化到 M55M1 TFLite 图中。
 覆盖的关键测试包括：
 
 - `test_litert_mcu_export_arguments`
-- `test_litert_uint8_wrapper`
+- `test_litert_quantized_wrapper`
 - `test_export_litert_m55m1`
 - `test_mcu_optimized_c2f_matches_fused_forward`
 - `test_separate_detect_outputs_decode_to_standard_predictions`
@@ -395,17 +407,19 @@ NMS 仍在调用方执行，未被固化到 M55M1 TFLite 图中。
 - `--quantize` 映射为 `quantize=8`。
 - LiteRT 自动使用 CPU。
 - `--uint8_io_dtype` 未配合 `--quantize` 时拒绝导出。
-- UINT8 模型筛选、六输出重排和 metadata 嵌入。
+- INT8/UINT8 模型筛选、六输出重排和 metadata 嵌入。
+- 输入 tensor 和 SignatureDef 均使用名称 `images`。
+- INT8/UINT8 输入均为 NHWC，输入路径不存在布局 Transpose。
 - INT8 M55M1 TFLite 无 `SPLIT` 算子。
 
 ### 11.2 真实模型导出
 
 使用 `runs/detect/train/weights/best.pt`、`imgsz=192` 完成两条真实导出：
 
-| 产物                | 输入                     | 输出                             | Split 检查 |
-| ------------------- | ------------------------ | -------------------------------- | ---------- |
-| `best_int8.tflite`  | INT8 `(1, 3, 192, 192)`  | 六个 INT8 输出，3 box + 3 class  | 无 `SPLIT` |
-| `best_uint8.tflite` | UINT8 `(1, 192, 192, 3)` | 六个 UINT8 输出，3 box + 3 class | 无 `SPLIT` |
+| 产物                | 输入                            | 输入侧首算子     | 输出                             | Split 检查 |
+| ------------------- | ------------------------------- | ---------------- | -------------------------------- | ---------- |
+| `best_int8.tflite`  | `images`: INT8 `(1,192,192,3)`  | `PAD → CONV_2D`  | 六个 INT8 输出，3 box + 3 class  | 无 `SPLIT` |
+| `best_uint8.tflite` | `images`: UINT8 `(1,192,192,3)` | `QUANTIZE → PAD` | 六个 UINT8 输出，3 box + 3 class | 无 `SPLIT` |
 
 六输出顺序和形状已经通过 `ai_edge_litert.Interpreter` 检查。真实导出、Python 编译检查、目标测试、
 `git diff --check` 和参考文档生成均通过。
@@ -452,14 +466,14 @@ model.export(
 
 ## 13. 依赖和平台
 
-默认 LiteRT 导出依赖：
+标准 LiteRT 导出依赖：
 
 - `litert-torch>=0.9.0`
 - `ai-edge-litert>=2.1.4`
 - 静态或动态量化时需要 `ai-edge-quantizer>=0.6.0`
 
-UINT8 兼容路径还需要 TensorFlow、onnx2tf、ONNX、onnxruntime、flatbuffers 等 TensorFlow 导出依赖。Exporter
-会通过 Ultralytics 依赖检查尝试安装缺失包。
+M55M1 六输出静态 PTQ 的 INT8 和 UINT8 路径都需要 TensorFlow、onnx2tf、ONNX、onnxruntime、flatbuffers 等
+TensorFlow 导出依赖。Exporter 会通过 Ultralytics 依赖检查尝试安装缺失包。
 
 当前 LiteRT 导出支持 Linux x86 和 macOS；M55M1 的真实验证在 Linux x86、Python 3.12 环境完成。生成的
 TFLite 仍需使用新唐提供的 M55M1/Ethos-U55 配置和 Vela 工具链完成离线编译，Vela 编译及 MCU 固件集成不在
@@ -470,9 +484,9 @@ TFLite 仍需使用新唐提供的 M55M1/Ethos-U55 配置和 Vela 工具链完�
 - 六输出只支持具有三个 Detect 特征层级的检测模型。
 - 六输出不支持图内 NMS，必须在 MCU 或主机侧后处理。
 - end-to-end Detect 分支会被关闭。
-- UINT8 路径为 ONNX → onnx2tf 兼容路径，输入布局与默认 INT8 路径不同。
-- INT8 为 NCHW；UINT8 为 NHWC，固件不能只修改 dtype 而忽略布局。
-- UINT8 输出重排依赖 onnx2tf 保留的输出序号；序号不完整时导出会主动失败。
+- M55M1 INT8/UINT8 静态 PTQ 均为 ONNX → onnx2tf 路径，输入固定为名为 `images` 的 NHWC 张量。
+- UINT8 与 INT8 只改变边界 dtype，不改变输入布局和六输出顺序。
+- 输出重排依赖 onnx2tf 保留的输出序号；序号不完整时导出会主动失败。
 - 校准默认遍历所选 split 的全部数据，超大校准集应通过 `fraction` 控制。
 - `experimental_preserve_all_tensors` 会增加校准阶段内存使用，这是收集中间张量范围的预期行为。
 - 目前只验证了 batch 1 的 M55M1 部署接口。
@@ -491,8 +505,9 @@ python run.py --weights=model.pt export --format litert \
 
 ## 16. 关键代码修改前后对比
 
-本节中的“修改前”均来自 `official-latest@344ce86667693149baad3150218db2f84db218b7`，“修改后”均来自
-`deve@9d20bc1c44fd28d9018854297daf4efd351a8914`。为便于阅读，只省略与 M55M1 无关且前后完全相同的上下文。
+本节记录前两阶段适配：“修改前”来自 `official-latest@344ce86667693149baad3150218db2f84db218b7`，
+“修改后”来自 `deve@9d20bc1c44fd28d9018854297daf4efd351a8914`。后续原生 NHWC 输入修复见第 17 章。为便于阅读，
+只省略与 M55M1 无关且前后完全相同的上下文。
 
 代码块使用通用 `diff` 配色：以 `-` 开头的是修改前代码，通常显示为红色背景；以 `+` 开头的是修改后代码，
 通常显示为绿色背景。实际色彩由 GitHub、VS Code 或 MkDocs 的当前主题决定。`-`/`+` 是对比标记，不属于可执行
@@ -1359,4 +1374,233 @@ python run.py --weights=model.pt export --format litert \
 +         * strides
 +     )
 +     return torch.cat((dbox, score.sigmoid()), 1)
+```
+
+## 17. 原生 NHWC 输入修复代码对比
+
+本章记录 `9d20bc1c4` 到 `cee59a251` 的输入 ABI 修复。背景颜色规则与第 16 章相同：红色 `-` 为修复前，
+绿色 `+` 为修复后。
+
+### 17.1 导出图入口
+
+修复前，M55M1 默认 INT8 仍走 `litert_torch`，TFLite 对外暴露 NCHW 输入并在入口执行布局转换：
+
+```diff
+- serving_default_args_0: INT8 (1, 3, 192, 192)
+-     → TRANSPOSE
+-     → PAD
+-     → CONV_2D
+```
+
+修复后，INT8 与 UINT8 都通过 onnx2tf 生成原生 NHWC 图，并统一输入名：
+
+```diff
++ images: INT8/UINT8 (1, 192, 192, 3)
++     → [optional boundary QUANTIZE for UINT8]
++     → PAD
++     → CONV_2D
+```
+
+### 17.2 Exporter 路由
+
+文件：`ultralytics/engine/exporter.py`
+
+修复前只有 UINT8 使用 onnx2tf，默认 INT8 继续使用 `litert_torch`：
+
+```diff
+- from ultralytics.utils.export.litert import onnx2litert_uint8, torch2litert
+-
+- if self.args.uint8_io_dtype:
+-     self.args.simplify = True
+-     return onnx2litert_uint8(
+-         self.export_onnx(),
+-         self.file,
+-         images=self.get_int8_calibration_images(prefix),
+-         metadata=self.metadata,
+-         prefix=prefix,
+-     )
+```
+
+修复后，六输出静态 INT8 和显式 UINT8 都进入统一的 onnx2tf PTQ 路径：
+
+```diff
++ from ultralytics.utils.export.litert import (
++     onnx2litert_quantized,
++     torch2litert,
++ )
++
++ if self.args.uint8_io_dtype or (
++     self.args.separate_outputs and self.args.quantize == 8
++ ):
++     self.args.simplify = True
++     return onnx2litert_quantized(
++         self.export_onnx(),
++         self.file,
++         images=self.get_int8_calibration_images(prefix),
++         metadata=self.metadata,
++         prefix=prefix,
++         uint8_io_dtype=self.args.uint8_io_dtype,
++     )
+```
+
+普通 `separate_outputs=False` 的 LiteRT 导出仍保留官方 `litert_torch` 路径，不受此修改影响。
+
+### 17.3 统一 INT8/UINT8 转换函数
+
+文件：`ultralytics/utils/export/litert.py`
+
+修复前函数只筛选 UINT8 模型：
+
+```diff
+- def onnx2litert_uint8(
+-     onnx_file: str | Path,
+-     file: str | Path,
+-     images,
+-     metadata: dict | None,
+-     prefix: str,
+- ) -> Path:
+-     file = Path(file)
+-     output_file = file.with_name(f"{file.stem}_uint8.tflite")
+-     # onnx2saved_model(..., uint8_io_dtype=True)
+-     # Select the only model whose inputs and outputs are np.uint8.
+```
+
+修复后按 `uint8_io_dtype` 选择 INT8 或 UINT8，并强制 M55M1 使用 per-tensor PTQ、保留 ONNX I/O 名称：
+
+```diff
++ def onnx2litert_quantized(
++     onnx_file: str | Path,
++     file: str | Path,
++     images,
++     metadata: dict | None,
++     prefix: str,
++     uint8_io_dtype: bool = False,
++ ) -> Path:
++     file = Path(file)
++     io_dtype = np.uint8 if uint8_io_dtype else np.int8
++     quant_tag = "uint8" if uint8_io_dtype else "int8"
++     output_file = file.with_name(f"{file.stem}_{quant_tag}.tflite")
++     onnx2saved_model(
++         str(onnx_file),
++         output_dir,
++         quantize=8,
++         images=images,
++         uint8_io_dtype=uint8_io_dtype,
++         preserve_io_names=True,
++         per_tensor_quantization=True,
++         prefix=prefix,
++     )
++     # Select exactly one model whose input and outputs use io_dtype.
++     _finalize_mcu_model(output_file, metadata, io_dtype)
++     _embed_metadata(output_file, metadata)
++     return output_file
+```
+
+### 17.4 输入命名、布局和输入路径校验
+
+修复前只有六输出重排：
+
+```diff
+- def _reorder_separated_outputs(file: Path) -> None:
+-     # Parse PartitionedCall:0..5 and reorder subgraph.outputs.
+```
+
+修复后把输入 ABI 与输出 ABI 放在同一个 FlatBuffer finalize 步骤中：
+
+```diff
++ def _finalize_mcu_model(
++     file: Path,
++     metadata: dict | None,
++     io_dtype,
++ ) -> None:
++     model = schema.ModelT.InitFromObj(
++         schema.Model.GetRootAsModel(file.read_bytes(), 0)
++     )
++     subgraph = model.subgraphs[0]
++     if len(subgraph.inputs) != 1:
++         raise RuntimeError(
++             f"Expected one LiteRT model input, but found {len(subgraph.inputs)}."
++         )
++
++     input_index = subgraph.inputs[0]
++     subgraph.tensors[input_index].name = b"images"
++     for signature in model.signatureDefs or []:
++         for signature_input in signature.inputs or []:
++             if signature_input.tensorIndex == input_index:
++                 signature_input.name = b"images"
++
++     boundary_tensors = {input_index}
++     boundary_ops = {
++         schema.BuiltinOperator.QUANTIZE,
++         schema.BuiltinOperator.DEQUANTIZE,
++         schema.BuiltinOperator.CAST,
++     }
++     for op in subgraph.operators:
++         if any(index in boundary_tensors for index in op.inputs):
++             op_code = model.operatorCodes[op.opcodeIndex].builtinCode
++             if op_code == schema.BuiltinOperator.TRANSPOSE:
++                 raise RuntimeError(
++                     "M55M1 LiteRT input must be native NHWC, "
++                     "but its input path contains TRANSPOSE."
++                 )
++             if op_code in boundary_ops:
++                 boundary_tensors.update(op.outputs)
++
++     # Restore PartitionedCall:0..5 output order and repack the model.
++     # Reopen with Interpreter and validate:
++     #   input.name == "images"
++     #   input.shape[-1] == metadata["channels"]
++     #   every model input/output dtype == io_dtype
+```
+
+该校验不是简单删除一个 Transpose 节点。模型先通过 onnx2tf 重新生成原生 NHWC 卷积图；finalize 阶段只负责
+拒绝错误图并固定 ABI，避免直接删除 Transpose 后造成卷积读取错误布局的数据。
+
+### 17.5 onnx2tf 参数
+
+文件：`ultralytics/utils/export/tensorflow.py`
+
+修复前只有 UINT8 自动启用 per-tensor 和名称保留：
+
+```diff
+- quant_type="per-tensor" if uint8_io_dtype else "per-channel"
+- copy_onnx_input_output_names_to_tflite=uint8_io_dtype
+```
+
+修复后允许 INT8 M55M1 路径显式启用相同行为，同时不改变其他 TensorFlow 导出默认值：
+
+```diff
++ def onnx2saved_model(
++     # ... existing arguments ...
++     uint8_io_dtype: bool = False,
++     preserve_io_names: bool = False,
++     per_tensor_quantization: bool = False,
++     # ...
++ ):
++     # ...
++     quant_type=(
++         "per-tensor"
++         if uint8_io_dtype or per_tensor_quantization
++         else "per-channel"
++     )
++     copy_onnx_input_output_names_to_tflite=(
++         uint8_io_dtype or preserve_io_names
++     )
+```
+
+### 17.6 修复后真实模型检查
+
+```text
+best_int8.tflite
+  input: images, INT8,  [1, 192, 192, 3]
+  first operators: PAD, CONV_2D, LOGISTIC
+
+best_uint8.tflite
+  input: images, UINT8, [1, 192, 192, 3]
+  first operators: QUANTIZE, PAD, CONV_2D
+
+both
+  outputs: 6 tensors ordered as box_P3, box_P4, box_P5, cls_P3, cls_P4, cls_P5
+  input-layout Transpose: absent
+  C2f Split operators: absent
 ```
