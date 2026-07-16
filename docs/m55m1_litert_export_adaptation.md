@@ -305,6 +305,43 @@ onnx2tf 生成的 TFLite 可能按内部张量遍历顺序暴露输出，而不�
 
 如果不能得到完整的 `0..5` 集合，导出会失败，不会输出一个顺序不确定的模型。
 
+### 7.5 M55M1 后处理输出索引
+
+完成上述重排后，`GetOutputTensor(N)` 与 `PartitionedCall:N` 的分支后缀一致。当前 192×192、四分类模型的
+输出 ABI 为：
+
+| 索引 | 输出分支            | Shape          | 检测层级  | 含义       |
+| ---- | ------------------- | -------------- | --------- | ---------- |
+| 0    | `PartitionedCall:0` | `[1, 576, 64]` | stride 8  | DFL box    |
+| 1    | `PartitionedCall:1` | `[1, 144, 64]` | stride 16 | DFL box    |
+| 2    | `PartitionedCall:2` | `[1, 36, 64]`  | stride 32 | DFL box    |
+| 3    | `PartitionedCall:3` | `[1, 576, 4]`  | stride 8  | confidence |
+| 4    | `PartitionedCall:4` | `[1, 144, 4]`  | stride 16 | confidence |
+| 5    | `PartitionedCall:5` | `[1, 36, 4]`   | stride 32 | confidence |
+
+M55M1 示例工程的后处理宏应与该 ABI 对齐：
+
+```cpp
+#define YOLOV8N_OD_STRIDE8_CONFIDENCE_TENSOR_INDEX  (3)
+#define YOLOV8N_OD_STRIDE16_CONFIDENCE_TENSOR_INDEX (4)
+#define YOLOV8N_OD_STRIDE32_CONFIDENCE_TENSOR_INDEX (5)
+
+#define YOLOV8N_OD_STRIDE8_BOX_TENSOR_INDEX         (0)
+#define YOLOV8N_OD_STRIDE16_BOX_TENSOR_INDEX        (1)
+#define YOLOV8N_OD_STRIDE32_BOX_TENSOR_INDEX        (2)
+```
+
+工程配置还需要同步当前模型的输入尺寸和类别数：
+
+```cpp
+#define YOLOV8_OD_INPUT_TENSOR (192)
+#define YOLOV8N_OD_CLASS       (4)
+```
+
+原厂示例中的 `confidence = 2, 4, 3` 和 `box = 0, 1, 5` 只匹配原厂模型的历史混排输出，不能用于本文导出器
+固定为 `0..5` 顺序的新模型。更换输入尺寸或类别数时，应重新核对每个输出的 Shape；三个尺度的 anchor 数分别为
+`(H / 8) × (W / 8)`、`(H / 16) × (W / 16)` 和 `(H / 32) × (W / 32)`。
+
 ## 8. 校准数据行为
 
 校准 DataLoader 由 `Exporter.get_int8_calibration_dataloader()` 创建：
@@ -423,6 +460,19 @@ NMS 仍在调用方执行，未被固化到 M55M1 TFLite 图中。
 
 六输出顺序和形状已经通过 `ai_edge_litert.Interpreter` 检查。真实导出、Python 编译检查、目标测试、
 `git diff --check` 和参考文档生成均通过。
+
+### 11.3 M55M1 板端验证
+
+| 日期       | 修改与验证结果                                                                                   |
+| ---------- | ------------------------------------------------------------------------------------------------ |
+| 2026-07-15 | INT8/UINT8 模型改为原生 NHWC 输入，入口 `Transpose` 消失；详细实现和图结构见第 17 章。            |
+| 2026-07-16 | 按第 7.5 节的输出分支编号修改六个 MCU 宏，`tensor size not match` 和满屏框消失，识别结果恢复正常。 |
+
+沿用原厂输出宏时，stride 8 confidence 会错误读取当前模型的输出 2，即 `[1, 36, 64]` 的 stride 32 box。
+对于四分类模型，`36 × 64 = 576 × 4`，错误张量的字节数恰好通过 stride 8 confidence 的尺寸检查，DFL
+数据随后被当成分类置信度，产生大量假框。处理 stride 32 时又把 `[1, 576, 4]` 当成 `[1, 36, 4]`，最终触发
+`CalDetectionBox(): error tensor size not match`。按 `confidence = 3, 4, 5`、`box = 0, 1, 2` 修正宏并重新
+编译固件后，两种现象均消失。
 
 ## 12. 推荐使用方式
 
