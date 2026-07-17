@@ -1173,9 +1173,16 @@ def test_nn_modules_block():
 
 
 def test_mcu_optimized_c2f_matches_fused_forward():
-    """Check the split-free C2f export path is numerically equivalent to its fused forward path."""
+    """Check the split-free C2f path is equivalent and only selected by export state."""
     from ultralytics.nn.modules.block import C2f
     from ultralytics.utils.torch_utils import fuse_conv_and_bn
+
+    train_block = C2f(8, 16, n=2).train()
+    train_block.export_hw_optimized = True
+    train_output = train_block(torch.randn(1, 8, 12, 12, requires_grad=True))
+    train_output.sum().backward()
+    assert train_block.cv1.conv.weight.grad is not None
+    assert not hasattr(train_block, "cv1_1")
 
     block = C2f(8, 16, n=2).eval()
     x = torch.randn(1, 8, 12, 12)
@@ -1183,9 +1190,12 @@ def test_mcu_optimized_c2f_matches_fused_forward():
     delattr(block.cv1, "bn")
     block.cv1.forward = block.cv1.forward_fuse
     expected = block(x)
-    actual = block.forward_hw_optimized(x)
-    assert torch.allclose(actual, expected, atol=1e-6)
-    assert torch.allclose(block.forward_hw_optimized(x), expected, atol=1e-6)
+    block.export_hw_optimized = True
+    assert torch.allclose(block(x), expected, atol=1e-6)
+    assert not hasattr(block, "cv1_1")
+    block.export = True
+    assert torch.allclose(block(x), expected, atol=1e-6)
+    assert torch.allclose(block(x), expected, atol=1e-6)
 
 
 def test_separate_detect_outputs_decode_to_standard_predictions():
@@ -1197,7 +1207,9 @@ def test_separate_detect_outputs_decode_to_standard_predictions():
     head.stride = torch.tensor([8.0, 16.0, 32.0])
     features = [torch.randn(1, channels, size, size) for channels, size in ((8, 8), (16, 4), (32, 2))]
     expected = head([x.clone() for x in features])[0]
-    head.export = head.separate_outputs = True
+    head.separate_outputs = True
+    assert torch.allclose(head([x.clone() for x in features])[0], expected)
+    head.export = True
     outputs = head([x.clone() for x in features])
     actual = decode_bbox(outputs, (1, 3, 64, 64), num_classes=3)
     assert len(outputs) == 6
@@ -1210,6 +1222,9 @@ def test_separate_detect_outputs_decode_to_standard_predictions():
         (1, 4, 3),
     ]
     assert torch.allclose(actual, expected, atol=1e-5)
+    head.export = False
+    head.train()
+    assert isinstance(head([x.clone() for x in features]), dict)
 
 
 def test_run_export_ptq_arguments(monkeypatch):

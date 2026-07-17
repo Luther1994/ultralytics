@@ -211,7 +211,8 @@ Detection models for the Nuvoton M55M1 can keep DFL box decoding, sigmoid, conca
 graph. The resulting LiteRT model has one INT8 NHWC input named `images` and six INT8 outputs ordered as three
 box-regression tensors followed by three class-logit tensors. The input feeds the padding/convolution path directly,
 without an input-layout Transpose operator. `export_hw_optimized=True` also removes the C2f channel-split operators that
-are unfriendly to MCU NPU compilers.
+are unfriendly to MCU NPU compilers. Both graph changes are gated by module export state and applied only to the
+deep-copied export model; training, standard prediction, and validation retain the original network paths.
 
 ```python
 from ultralytics import YOLO

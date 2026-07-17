@@ -132,7 +132,7 @@ venv.bak/
 # VSCode project settings
 .vscode/
 .devcontainer/
-
+.codex/
 # Rope project settings
 .ropeproject
 

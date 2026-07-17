@@ -784,9 +784,9 @@ class Exporter:
                 if hasattr(model, "pe") and hasattr(m, "fuse") and not hasattr(m, "lrpc"):  # for YOLOE models
                     m.fuse(model.pe.to(self.device))
             elif isinstance(m, C2f):
-                if self.args.export_hw_optimized:
-                    m.forward = m.forward_hw_optimized
-                elif not is_tf_format:
+                m.export = True
+                m.export_hw_optimized = self.args.export_hw_optimized
+                if not m.export_hw_optimized and not is_tf_format:
                     # EdgeTPU does not support FlexSplitV while split provides cleaner ONNX graph
                     m.forward = m.forward_split
 

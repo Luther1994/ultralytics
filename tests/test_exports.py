@@ -659,8 +659,11 @@ def test_export_litert_m55m1(isolated_model):
     import numpy as np
     from ai_edge_litert.interpreter import Interpreter
 
+    from ultralytics.nn.modules.block import C2f
+
+    model = YOLO(isolated_model)
     file = Path(
-        YOLO(isolated_model).export(
+        model.export(
             format="litert", imgsz=32, quantize=8, separate_outputs=True, export_hw_optimized=True
         )
     )
@@ -676,6 +679,11 @@ def test_export_litert_m55m1(isolated_model):
     assert all(output["dtype"] == np.int8 for output in outputs)
     assert ops[0]["op_name"] != "TRANSPOSE"
     assert not any("SPLIT" in op["op_name"] for op in ops)
+    assert all(
+        not module.export and not module.export_hw_optimized
+        for module in model.model.modules()
+        if isinstance(module, C2f)
+    )
     file.unlink()
 
 

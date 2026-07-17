@@ -164,7 +164,7 @@ def parse_args():
         "--weights",
         "-W",
         type=str,
-        default="weights/yolo11x.pt",
+        default="weights/yolov8s.pt",
         help="Path to the pretrained weights",
     )
     parser.add_argument("--device", type=str, default="cuda:0", help="Device to run on")
@@ -176,7 +176,7 @@ def parse_args():
         "--data",
         "-D",
         type=str,
-        default="cfg/datasets/Intelligence.yaml",
+        default="cfg/datasets/military.yaml",
         help="Path to dataset YAML",
     )
     train_parser.add_argument(
