@@ -1,6 +1,6 @@
 import argparse
 from ultralytics import YOLO
-
+from pprint import pprint
 TASK_CHOICES = ("detect", "segment", "classify", "pose", "obb")
 
 
@@ -287,12 +287,6 @@ def parse_args():
         action="store_true",
         help="Export three box and three class tensors (enabled by default).",
     )
-    separate_outputs_group.add_argument(
-        "--no_separate_outputs",
-        dest="separate_outputs",
-        action="store_false",
-        help="Disable the M55M1 six-output export path.",
-    )
     export_parser.set_defaults(separate_outputs=True)
     hw_optimized_group = export_parser.add_mutually_exclusive_group()
     hw_optimized_group.add_argument(
@@ -300,12 +294,6 @@ def parse_args():
         dest="export_hw_optimized",
         action="store_true",
         help="Enable the split-free C2f export path (enabled by default).",
-    )
-    hw_optimized_group.add_argument(
-        "--no_export_hw_optimized",
-        dest="export_hw_optimized",
-        action="store_false",
-        help="Disable the M55M1 split-free C2f export path.",
     )
     export_parser.set_defaults(export_hw_optimized=True)
     export_parser.add_argument(
@@ -347,6 +335,8 @@ def run(args):
         )
 
     elif args.command == "export":
+        pprint(vars(args),sort_dicts=False)
+        print('\n')
         model.export(
             args.format,
             batch=args.batch,

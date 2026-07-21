@@ -313,7 +313,7 @@ class C2f(nn.Module):
         if self.export and self.export_hw_optimized:
             return self.forward_hw_optimized(x)
         y = list(self.cv1(x).chunk(2, 1))
-        y.extend(m(y[-1]) for m in self.m)
+        y.extend(m(y[-1]) for m in self.m) # 中间的每一层BottleNeck计算结果都会被保留
         return self.cv2(torch.cat(y, 1))
 
     def forward_split(self, x: torch.Tensor) -> torch.Tensor:
@@ -327,6 +327,7 @@ class C2f(nn.Module):
         """Run fused C2f with two parallel convolutions instead of a channel split for MCU NPUs."""
         if not hasattr(self, "cv1_1"):
             if hasattr(self.cv1, "bn"):
+                # 这个分支只在导出的时候用到，导出不应该有bn层了，会和conv融合到一起变成一个层
                 raise RuntimeError("C2f.forward_hw_optimized() requires a fused model")
             conv = self.cv1.conv
             kwargs = {
@@ -349,6 +350,7 @@ class C2f(nn.Module):
                 .requires_grad_(False)
             )
             with torch.no_grad():
+                # 将第一次的卷积的权重拆开，分成对称的两个卷积核，用来模拟chunk的行为
                 self.cv1_1.weight.copy_(conv.weight[: self.c])
                 self.cv1_2.weight.copy_(conv.weight[self.c :])
                 self.cv1_1.bias.copy_(conv.bias[: self.c])
